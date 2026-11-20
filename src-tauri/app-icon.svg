@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0C0C0C" />
+      <stop offset="1" stop-color="#000000" />
+    </linearGradient>
+    <radialGradient id="violet" cx="0.22" cy="0.2" r="0.7">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.55" />
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="pink" cx="0.85" cy="0.9" r="0.6">
+      <stop offset="0" stop-color="#BDBDBD" stop-opacity="0.35" />
+      <stop offset="1" stop-color="#BDBDBD" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="planet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" />
+      <stop offset="1" stop-color="#8C8C8C" />
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38" />
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg)" />
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#violet)" />
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#pink)" />
+
+  <ellipse cx="512" cy="528" rx="372" ry="112" fill="none" stroke="url(#planet)" stroke-width="30"
+           opacity="0.55" transform="rotate(-20 512 528)" />
+  <circle cx="512" cy="512" r="212" fill="url(#planet)" />
+  <circle cx="512" cy="512" r="212" fill="url(#shine)" />
+  <path d="M462 410v204a16 16 0 0 0 24.5 13.6l163-102a16 16 0 0 0 0-27.2l-163-102A16 16 0 0 0 462 410z"
+        fill="#000000" opacity="0.9" />
+
+  <circle cx="800" cy="236" r="16" fill="#BDBDBD" />
+  <circle cx="228" cy="300" r="9" fill="#F5F5F5" opacity="0.85" />
+  <circle cx="768" cy="800" r="8" fill="#F5F5F5" opacity="0.7" />
+  <circle cx="300" cy="812" r="6" fill="#8C8C8C" opacity="0.8" />
+
+  <rect x="68" y="68" width="888" height="888" rx="204" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="8" />
+</svg>
