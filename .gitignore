@@ -6,3 +6,11 @@ src-tauri/gen/
 release/
 *.log
 README.md
+dtf/
+reklama/
+
+/3d/
+/voice/
+installer/src-tauri/target/
+installer/src-tauri/payload/
+installer/src-tauri/gen/

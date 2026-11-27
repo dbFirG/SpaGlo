@@ -1,5 +1,7 @@
 mod background;
 mod cover;
+mod engine;
+mod equalizer;
 mod tracks;
 mod usage;
 mod wallpaper;
@@ -65,9 +67,11 @@ fn apply_material(_window: &WebviewWindow) -> &'static str {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            background::show_main(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::new().build())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(WindowMaterial(Mutex::new("none")))
         .manage(background::BackgroundMode(AtomicBool::new(false)))
         .on_window_event(|window, event| {
@@ -88,6 +92,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.manage(engine::spawn(app.handle().clone()));
             if let Some(window) = app.get_webview_window("main") {
                 let material = apply_material(&window);
                 if let Ok(mut current) = app.state::<WindowMaterial>().0.lock() {
@@ -102,6 +107,8 @@ pub fn run() {
             restore_access,
             window_material,
             background::set_background_mode,
+            engine::player_send,
+            engine::player_snapshot,
             usage::resource_usage,
             wallpaper::wallpaper_set_autopause,
             wallpaper::wallpaper_scan_folder,

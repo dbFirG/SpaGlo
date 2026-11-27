@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SpaGlo",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "identifier": "com.spaglo.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,11 +16,11 @@
         "title": "SpaGlo",
         "width": 1180,
         "height": 760,
-        "minWidth": 900,
-        "minHeight": 600,
+        "minWidth": 320,
+        "minHeight": 160,
         "center": true,
         "resizable": true,
-        "decorations": true,
+        "decorations": false,
         "transparent": false,
         "theme": "Dark",
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required"
@@ -38,7 +38,7 @@
     "active": true,
     "targets": ["nsis", "msi"],
     "category": "Music",
-    "shortDescription": "Космический музыкальный плеер",
+    "shortDescription": "Музыкальный плеер и живые обои",
     "longDescription": "SpaGlo — локальный музыкальный плеер для Windows 11 в стиле Liquid Glass.",
     "icon": [
       "icons/32x32.png",
@@ -50,7 +50,10 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["Russian", "English"]
+        "languages": ["Russian", "English"],
+        "sidebarImage": "installer/sidebar.bmp",
+        "headerImage": "installer/header.bmp",
+        "installerIcon": "icons/icon.ico"
       },
       "wix": {
         "language": "ru-RU"

@@ -195,6 +195,18 @@ export class VirtualList {
     this.render(true);
   }
 
+  setRowHeight(height) {
+    if (height === this.rowHeight) return;
+    this.rowHeight = height;
+    for (const row of this.rendered.values()) {
+      row.remove();
+      this.pool.push(row);
+    }
+    this.rendered.clear();
+    this.spacer.style.height = `${this.items.length * height}px`;
+    this.render(true);
+  }
+
   schedule() {
     if (this.frame) return;
     this.frame = requestAnimationFrame(() => {

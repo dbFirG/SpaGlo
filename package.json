@@ -1,7 +1,7 @@
 {
   "name": "spaglo",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "SpaGlo — космический музыкальный плеер для Windows 11",
   "type": "module",
   "scripts": {
@@ -11,9 +11,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5.3.0",
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-dialog": "^2.8.4",
-    "@tauri-apps/plugin-global-shortcut": "^2.4.1",
     "@tauri-apps/plugin-store": "^2.5.1"
   },
   "devDependencies": {

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 pub struct BackgroundMode(pub AtomicBool);
 
@@ -73,9 +73,9 @@ fn create_tray(app: &AppHandle) -> Result<(), String> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),
             "quit" => app.exit(0),
-            command @ ("toggle" | "prev" | "next") => {
-                let _ = app.emit("tray-command", command);
-            }
+            "toggle" => app.state::<crate::engine::EngineHandle>().send(crate::engine::Cmd::Toggle),
+            "prev" => app.state::<crate::engine::EngineHandle>().send(crate::engine::Cmd::Prev),
+            "next" => app.state::<crate::engine::EngineHandle>().send(crate::engine::Cmd::Next),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

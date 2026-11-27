@@ -429,6 +429,15 @@ export class Player extends EventTarget {
     return result;
   }
 
+  previous(limit = 10) {
+    const result = [];
+    for (let pos = this.pos - 1; pos >= 0 && result.length < limit; pos--) {
+      const track = this.trackAt(pos);
+      if (track) result.push(track);
+    }
+    return result;
+  }
+
   forget(removed) {
     this.queue = this.queue.filter((path) => !removed.has(path));
     if (this.current && removed.has(this.current.path)) this.unload();

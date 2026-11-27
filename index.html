@@ -88,6 +88,10 @@
         <rect x="3.5" y="5" width="17" height="14" rx="2" />
         <path d="M10 9.5v5l4.2-2.5z" />
       </symbol>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 14v7" /></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5" /></symbol>
       <symbol id="i-edit" viewBox="0 0 24 24">
         <path d="M5 19l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L9 18l-4 1z" />
         <path d="M14.5 6.5l3 3" />
@@ -99,9 +103,34 @@
       </symbol>
     </svg>
 
+    <header class="titlebar" id="titlebar" data-tauri-drag-region>
+      <span class="titlebar__title" data-tauri-drag-region>
+        <svg class="icon icon--sm titlebar__icon"><use href="#i-note" /></svg>
+        <span data-tauri-drag-region>SpaGlo</span>
+      </span>
+      <div class="titlebar__controls">
+        <button class="titlebar__btn" type="button" id="win-min" title="Свернуть" aria-label="Свернуть">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" /></svg>
+        </button>
+        <button class="titlebar__btn" type="button" id="win-max" title="Развернуть" aria-label="Развернуть">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><rect id="win-max-shape" x="2.5" y="2.5" width="7" height="7" rx="1.2" /></svg>
+        </button>
+        <button class="titlebar__btn titlebar__btn--close" type="button" id="win-close" title="Закрыть" aria-label="Закрыть">
+          <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="app-bg" id="app-bg" aria-hidden="true"><i></i><i></i></div>
+
     <div class="app" id="app">
       <aside class="sidebar glass">
-        <div class="logo">SpaGlo</div>
+        <div class="sidebar__head">
+          <div class="logo">SpaGlo</div>
+          <button class="icon-btn sidebar__toggle" type="button" id="sidebar-toggle" title="Свернуть панель" aria-label="Свернуть панель">
+            <svg class="icon"><use href="#i-sidebar" /></svg>
+          </button>
+        </div>
 
         <nav class="nav" aria-label="Разделы">
           <button class="nav-item is-active" type="button" data-view="library" aria-current="page">
@@ -130,8 +159,13 @@
               <svg class="icon icon--sm"><use href="#i-plus" /></svg>
             </button>
           </div>
+          <label class="side-search" id="playlist-search-box" hidden>
+            <svg class="icon icon--sm"><use href="#i-search" /></svg>
+            <input id="playlist-search" type="text" placeholder="Поиск плейлиста" autocomplete="off" spellcheck="false" aria-label="Поиск плейлиста" />
+          </label>
           <ul class="playlist-nav" id="playlist-nav"></ul>
           <p class="side-hint" id="playlist-nav-empty">Пока нет плейлистов</p>
+          <p class="side-hint" id="playlist-nav-none" hidden>Ничего не нашлось</p>
         </div>
       </aside>
 
@@ -141,16 +175,6 @@
             <div class="view-title">
               <h1 id="library-heading">Библиотека</h1>
               <span class="view-meta" id="library-count"></span>
-            </div>
-            <div class="view-actions">
-              <button class="btn btn--accent" type="button" id="add-folder">
-                <svg class="icon"><use href="#i-folder" /></svg>
-                <span>Добавить папку</span>
-              </button>
-              <button class="btn" type="button" id="add-files">
-                <svg class="icon"><use href="#i-plus" /></svg>
-                <span>Файлы</span>
-              </button>
             </div>
           </header>
 
@@ -182,6 +206,17 @@
             <div class="scan__bar"><div class="scan__fill" id="scan-fill"></div></div>
           </div>
 
+          <div class="sel-bar" id="sel-bar" hidden>
+            <span class="sel-bar__count" id="sel-count"></span>
+            <button class="btn" type="button" id="sel-queue">В очередь</button>
+            <button class="btn" type="button" id="sel-next">Следующими</button>
+            <button class="btn btn--accent" type="button" id="sel-playlist">В плейлист</button>
+            <button class="btn btn--danger" type="button" id="sel-remove">Убрать</button>
+            <button class="icon-btn" type="button" id="sel-clear" title="Снять выделение" aria-label="Снять выделение">
+              <svg class="icon"><use href="#i-close" /></svg>
+            </button>
+          </div>
+
           <div class="tracks" id="tracks">
             <div class="track-head" aria-hidden="true">
               <span class="track-num">#</span>
@@ -208,7 +243,7 @@
                 <circle cx="18" cy="92" r="2" fill="#F5F5F5" opacity="0.7" />
               </svg>
               <h2 id="empty-title">Здесь пока тихо</h2>
-              <p id="empty-text">Добавьте папку с музыкой, и SpaGlo соберёт библиотеку: mp3, flac, wav, ogg и m4a.</p>
+              <p id="empty-text">Добавьте папку с музыкой. Подойдут mp3, flac, wav, ogg и m4a.</p>
               <div class="empty__actions" id="empty-actions">
                 <button class="btn btn--accent" type="button" id="empty-add-folder">
                   <svg class="icon"><use href="#i-folder" /></svg>
@@ -248,7 +283,7 @@
             <h2 class="section-label">Далее в очереди</h2>
             <ol class="queue-list" id="queue-list"></ol>
             <p class="hint" id="queue-empty">
-              Очередь пуста. Нажмите «+» в строке трека или откройте меню правой кнопкой мыши, чтобы добавить его сюда.
+              Очередь пустая. Трек добавляется плюсиком в строке или через правую кнопку мыши.
             </p>
 
             <h2 class="section-label" id="upnext-label">Затем из библиотеки</h2>
@@ -283,7 +318,7 @@
           <div class="scroll" id="playlist-scroll">
             <ol class="queue-list playlist-list" id="playlist-list"></ol>
             <p class="hint" id="playlist-empty">
-              В плейлисте пока нет треков. Откройте меню правой кнопкой мыши на треке в библиотеке и выберите «Добавить в плейлист».
+              В плейлисте пусто. Нажмите на треке в библиотеке правой кнопкой и выберите «Добавить в плейлист».
             </p>
           </div>
         </section>
@@ -295,32 +330,12 @@
 
           <div class="scroll">
             <div class="wallpaper">
-              <div class="wallpaper__bar">
-                <button class="btn btn--accent" type="button" id="wallpaper-pick">Добавить видео</button>
-                <button class="btn" type="button" id="wallpaper-pick-folder">Добавить папку</button>
-                <button class="btn" type="button" id="wallpaper-toggle">Включить</button>
-                <span class="wallpaper__load" id="wallpaper-load" hidden></span>
-              </div>
-              <label class="switch-row wall-option">
-                <span class="switch-row__text">
-                  <span class="switch-row__title">Пауза, когда рабочий стол закрыт окнами</span>
-                  <span class="switch-row__note">
-                    Развёрнутое окно или игра на весь экран ставят видео на паузу: обои всё равно не видны,
-                    а видеокарта отдыхает.
-                  </span>
-                </span>
-                <input class="switch" type="checkbox" id="wallpaper-autopause" />
-              </label>
               <div class="wall-folders" id="wallpaper-folders"></div>
               <div class="wall-grid" id="wallpaper-grid"></div>
               <p class="hint" id="wallpaper-empty">
-                Здесь будут ваши видео для обоев. Добавьте один или несколько роликов, а затем выберите, какой играет.
+                Пока пусто. Видео добавляются в настройках, в разделе «Обои».
               </p>
-              <p class="hint">
-                mp4 (H.264), m4v, mov или webm. Без звука, под значками рабочего стола, пока запущен SpaGlo.
-                Список сохраняется, а кадры загружаются только когда вы открываете этот раздел. Добавленные папки
-                проверяются при входе: новые видео в них появляются сами.
-              </p>
+              <p class="hint">mp4 (H.264), m4v, mov, webm</p>
             </div>
           </div>
         </section>
@@ -330,17 +345,20 @@
             <div class="view-title"><h1 id="settings-heading">Настройки</h1></div>
           </header>
 
-          <div class="scroll">
+          <div class="scroll" id="settings-scroll">
             <div class="card glass-card">
               <div class="card__head">
                 <div>
-                  <h2>Папки библиотеки</h2>
-                  <p class="card__note">SpaGlo читает музыку только из этих папок и отдельно добавленных файлов.</p>
+                  <h2>Папки и библиотека</h2>
                 </div>
                 <div class="card__actions">
                   <button class="btn" type="button" id="settings-rescan">
                     <svg class="icon"><use href="#i-refresh" /></svg>
                     <span>Пересканировать</span>
+                  </button>
+                  <button class="btn" type="button" id="settings-add-files">
+                    <svg class="icon"><use href="#i-plus" /></svg>
+                    <span>Файлы</span>
                   </button>
                   <button class="btn btn--accent" type="button" id="settings-add-folder">
                     <svg class="icon"><use href="#i-plus" /></svg>
@@ -350,19 +368,27 @@
               </div>
               <ul class="folder-list" id="folder-list"></ul>
               <p class="hint" id="folder-empty">Папки ещё не добавлены.</p>
-            </div>
-
-            <div class="card glass-card">
-              <h2>Воспроизведение</h2>
-              <label class="switch-row">
+              <h3 class="sub-title">Обои</h3>
+              <div class="wallpaper__bar">
+                <button class="btn btn--accent" type="button" id="wallpaper-pick">Добавить видео</button>
+                <button class="btn" type="button" id="wallpaper-pick-folder">Добавить папку</button>
+                <button class="btn" type="button" id="wallpaper-rescan">
+                  <svg class="icon"><use href="#i-refresh" /></svg>
+                  <span>Пересканировать</span>
+                </button>
+                <span class="wallpaper__load" id="wallpaper-load" hidden></span>
+              </div>
+              <label class="switch-row wall-option">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Глобальные медиаклавиши</span>
-                  <span class="switch-row__note">
-                    Кнопки «Play/Pause», «Следующий» и «Предыдущий» управляют SpaGlo, даже когда окно свёрнуто.
-                    Другие плееры не получают эти клавиши, пока SpaGlo запущен.
-                  </span>
+                  <span class="switch-row__title">Пауза, когда рабочий стол закрыт окнами</span>
                 </span>
-                <input class="switch" type="checkbox" id="setting-media-keys" />
+                <input class="switch" type="checkbox" id="wallpaper-autopause" />
+              </label>
+              <label class="switch-row wall-option">
+                <span class="switch-row__text">
+                  <span class="switch-row__title">Включить обои</span>
+                </span>
+                <input class="switch" type="checkbox" id="wallpaper-toggle" />
               </label>
             </div>
 
@@ -376,7 +402,7 @@
                 <span class="opt-row__title">Фон</span>
                 <div class="swatches" id="ui-bg" role="group" aria-label="Цвет фона"></div>
               </div>
-              <p class="opt-note" id="ui-bg-note" hidden>Светлый фон затемнён, чтобы текст оставался читаемым.</p>
+              <p class="opt-note" id="ui-bg-note" hidden>Светлый фон затемнён, иначе текст не видно.</p>
               <div class="opt-row">
                 <span class="opt-row__title">Масштаб</span>
                 <div class="segmented" id="ui-zoom" role="group" aria-label="Масштаб интерфейса"></div>
@@ -385,54 +411,142 @@
                 <span class="opt-row__title">Скругления</span>
                 <div class="segmented" id="ui-radius" role="group" aria-label="Скругление углов"></div>
               </div>
+              <div class="adapt" id="anim-box">
+                <div class="adapt__head">
+                  <button class="adapt__toggle" type="button" id="anim-toggle" aria-expanded="false" aria-controls="anim-body">
+                    <svg class="icon icon--sm"><use href="#i-chevron" /></svg>
+                    <span>Анимации</span>
+                  </button>
+                  <input class="switch" type="checkbox" id="ui-anim" aria-label="Анимации" />
+                </div>
+                <div class="adapt__body" id="anim-body">
+                  <div class="adapt__inner">
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Переход между разделами</span></span>
+                      <input class="switch" type="checkbox" id="ui-animViews" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Размытие при переходе</span></span>
+                      <input class="switch" type="checkbox" id="ui-animBlur" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Сворачивание разделов</span></span>
+                      <input class="switch" type="checkbox" id="ui-animFold" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Плавный масштаб</span></span>
+                      <input class="switch" type="checkbox" id="ui-animZoom" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Наведение и нажатия</span></span>
+                      <input class="switch" type="checkbox" id="ui-animHover" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Смена цвета под обложку</span></span>
+                      <input class="switch" type="checkbox" id="ui-animColor" />
+                    </label>
+                  </div>
+                </div>
+              </div>
               <label class="switch-row">
                 <span class="switch-row__text">
-                  <span class="switch-row__title">Анимации</span>
-                  <span class="switch-row__note">Плавное появление разделов и плиток. Бесконечных анимаций нет: они зря грузят видеокарту.</span>
+                  <span class="switch-row__title">Liquid Glass</span>
                 </span>
-                <input class="switch" type="checkbox" id="ui-anim" />
+                <input class="switch" type="checkbox" id="ui-glass" />
               </label>
+              <div class="opt-row" id="ui-glass-row" hidden>
+                <span class="opt-row__title">Вид стекла</span>
+                <div class="segmented" id="ui-glass-style" role="group" aria-label="Вид стекла"></div>
+              </div>
+              <div class="adapt" id="adapt">
+                <div class="adapt__head">
+                  <button class="adapt__toggle" type="button" id="adapt-toggle" aria-expanded="false" aria-controls="adapt-body">
+                    <svg class="icon icon--sm"><use href="#i-chevron" /></svg>
+                    <span>Подстройка под обложку</span>
+                  </button>
+                  <input class="switch" type="checkbox" id="ui-adapt" aria-label="Подстройка под обложку" />
+                </div>
+                <div class="adapt__body" id="adapt-body">
+                  <div class="adapt__inner">
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Цвет акцента из обложки</span></span>
+                      <input class="switch" type="checkbox" id="ui-adapt-accent" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Цвет фона из обложки</span></span>
+                      <input class="switch" type="checkbox" id="ui-adapt-bg" />
+                    </label>
+                    <label class="switch-row">
+                      <span class="switch-row__text"><span class="switch-row__title">Размытая обложка на фоне</span></span>
+                      <input class="switch" type="checkbox" id="ui-adapt-blur" />
+                    </label>
+                    <div class="opt-row">
+                      <span class="opt-row__title">Размытие</span>
+                      <input class="range adapt__range" type="range" id="ui-blur-amount" min="10" max="120" step="1" aria-label="Размытие" />
+                    </div>
+                    <div class="opt-row">
+                      <span class="opt-row__title">Яркость обложки</span>
+                      <input class="range adapt__range" type="range" id="ui-blur-opacity" min="10" max="70" step="1" aria-label="Яркость обложки" />
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div class="card__actions opt-actions">
                 <button class="btn" type="button" id="ui-reset">Сбросить оформление</button>
               </div>
             </div>
 
             <div class="card glass-card">
-              <h2>Фоновый режим</h2>
+              <h2>Интерфейс</h2>
+              <div id="layout-list"></div>
+              <div class="card__actions opt-actions">
+                <button class="btn" type="button" id="layout-reset">Сбросить интерфейс</button>
+              </div>
+            </div>
+
+            <div class="card glass-card">
+              <h2>Бинды</h2>
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title">Горячие клавиши</span>
+                </span>
+                <input class="switch" type="checkbox" id="binds-on" />
+              </label>
+              <div id="binds-list"></div>
+              <div class="card__actions opt-actions">
+                <button class="btn" type="button" id="binds-reset">Сбросить все бинды</button>
+              </div>
+            </div>
+
+            <div class="card glass-card">
+              <h2>Другое</h2>
+              <h3 class="sub-title">Фоновый режим</h3>
               <label class="switch-row">
                 <span class="switch-row__text">
                   <span class="switch-row__title">Работать в фоне</span>
-                  <span class="switch-row__note">
-                    Закрытие окна прячет SpaGlo в трей: музыка и видеообои продолжают работать. Вернуть окно можно
-                    щелчком по значку в трее, а полностью выйти - через его меню.
-                  </span>
                 </span>
                 <input class="switch" type="checkbox" id="setting-background" />
               </label>
-            </div>
-
-            <div class="card glass-card">
-              <h2>Нагрузка</h2>
-              <p class="card__note">
-                Сколько памяти и процессора занимает SpaGlo. Сама программа и окно с интерфейсом считаются отдельно. Нажмите «Измерить», когда играет музыка или обои.
-              </p>
-              <div id="usage-panel"></div>
-            </div>
-
-            <div class="card glass-card">
-              <div class="card__head">
-                <div>
-                  <h2>Знакомство и сброс</h2>
-                  <p class="card__note">
-                    Короткий рассказ о приложении и замер нагрузки. Сброс до заводских удаляет библиотеку, плейлисты,
-                    список обоев и все настройки; файлы на диске остаются на месте.
-                  </p>
-                </div>
-                <div class="card__actions">
-                  <button class="btn" type="button" id="onb-open">Показать знакомство</button>
-                  <button class="btn btn--danger" type="button" id="factory-reset">Сбросить до заводских</button>
-                </div>
+              <h3 class="sub-title">Калибровка звука</h3>
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title">Применять калибровку</span>
+                </span>
+                <input class="switch" type="checkbox" id="cal-on" />
+              </label>
+              <div class="card__actions opt-actions">
+                <button class="btn btn--accent" type="button" id="cal-start">Пройти тест</button>
+                <button class="btn" type="button" id="cal-reset">Сбросить</button>
               </div>
+              <h3 class="sub-title">Голос</h3>
+              <label class="switch-row">
+                <span class="switch-row__text">
+                  <span class="switch-row__title">Озвучивать ошибки и подсказки</span>
+                </span>
+                <input class="switch" type="checkbox" id="voice-on" />
+              </label>
+              <h3 class="sub-title">Нагрузка</h3>
+              <div id="usage-panel"></div>
             </div>
 
             <div class="card glass-card">
@@ -442,21 +556,30 @@
                   <p class="card__note" id="library-stats"></p>
                 </div>
                 <div class="card__actions">
+                  <button class="btn" type="button" id="onb-open">Показать знакомство</button>
                   <button class="btn btn--danger" type="button" id="settings-clear">
                     <svg class="icon"><use href="#i-trash" /></svg>
                     <span>Очистить библиотеку</span>
                   </button>
+                  <button class="btn btn--danger" type="button" id="factory-reset">Сбросить до заводских</button>
                 </div>
               </div>
-              <p class="hint">Очистка убирает треки только из SpaGlo. Файлы на диске остаются на месте.</p>
             </div>
 
-            <p class="app-version" id="app-version">Версия 0.0.0 beta</p>
+            <p class="app-version" id="app-version">Версия 0.0.1 beta</p>
           </div>
         </section>
       </main>
 
       <footer class="player glass" aria-label="Управление воспроизведением">
+        <div class="mini-tools">
+          <button class="icon-btn" type="button" id="mini-pin" title="Закрепить поверх окон" aria-label="Закрепить поверх окон" aria-pressed="false">
+            <svg class="icon"><use href="#i-pin" /></svg>
+          </button>
+          <button class="icon-btn mini-expand" type="button" id="mini-expand" title="Увеличить окно" aria-label="Увеличить окно">
+            <svg class="icon"><use href="#i-expand" /></svg>
+          </button>
+        </div>
         <div class="player__track">
           <div class="cover cover--mini" id="cover-mini">
             <img alt="" hidden />
@@ -502,9 +625,50 @@
       </footer>
     </div>
 
+
     <div class="toasts" id="toasts" role="region" aria-live="polite" aria-label="Сообщения"></div>
 
     <div class="menu glass" id="menu" role="menu" hidden></div>
+
+    <div class="onb cal" id="cal" role="dialog" aria-modal="true" aria-labelledby="cal-title" hidden>
+      <div class="onb__panel">
+        <div class="onb__dots" id="cal-dots" aria-hidden="true"></div>
+        <h1 class="onb__title" id="cal-title">Калибровка звука</h1>
+        <div class="onb__body" id="cal-body"></div>
+        <div class="onb__actions">
+          <button class="btn" type="button" id="cal-cancel">Отмена</button>
+          <span class="onb__spacer"></span>
+          <button class="btn" type="button" id="cal-back">Назад</button>
+          <button class="btn btn--accent" type="button" id="cal-next">Звук пропал</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="np" id="np" role="dialog" aria-modal="true" aria-label="Сейчас играет" hidden>
+      <div class="np__bg" id="np-bg"></div>
+      <button class="icon-btn np__close" type="button" id="np-close" title="Закрыть" aria-label="Закрыть">
+        <svg class="icon"><use href="#i-close" /></svg>
+      </button>
+      <div class="np__stage" id="np-stage"></div>
+      <div class="np__controls">
+        <div class="np__seek">
+          <span class="seek__time" id="np-time-current">0:00</span>
+          <input class="range" type="range" id="np-seek" min="0" max="1000" value="0" step="1" aria-label="Перемотка" />
+          <span class="seek__time" id="np-time-total">0:00</span>
+        </div>
+        <div class="np__buttons">
+          <button class="icon-btn" type="button" id="np-prev" title="Предыдущий" aria-label="Предыдущий">
+            <svg class="icon"><use href="#i-prev" /></svg>
+          </button>
+          <button class="icon-btn icon-btn--play" type="button" id="np-play" title="Воспроизвести" aria-label="Воспроизвести">
+            <svg class="icon icon--lg" id="np-play-icon"><use href="#i-play" /></svg>
+          </button>
+          <button class="icon-btn" type="button" id="np-next" title="Следующий" aria-label="Следующий">
+            <svg class="icon"><use href="#i-next" /></svg>
+          </button>
+        </div>
+      </div>
+    </div>
 
     <div class="resume" id="resume" aria-live="polite">
       <div class="resume__box">

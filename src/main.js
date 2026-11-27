@@ -2,27 +2,33 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
-import { isRegistered, register, unregister } from '@tauri-apps/plugin-global-shortcut';
 
 import { Library, VirtualList, formatDuration, plural } from './library.js';
+import { NativePlayer } from './engine-player.js';
 import { Player } from './player.js';
+import { playVoice, setVoiceEnabled } from './voice.js';
+import { CHOICES, NAV_ITEMS, TOGGLES, applyLayout, normalizeLayout } from './layout.js';
+import { BIND_ACTIONS, bindOf, comboFromEvent, findConflict, formatCombo, matchesBind, normalizeBinds } from './binds.js';
 import {
   ACCENTS,
   BACKGROUNDS,
   DEFAULT_UI,
   RADII,
-  ZOOMS,
+  GLASS_STYLES, ZOOMS,
   accentValue,
   applyUiStyles,
   backgroundValue,
+  applyColors,
   normalizeUi,
+  tintFromColor,
 } from './appearance.js';
 import { Playlists, cleanName } from './playlists.js';
 import { flushStore, initStore, isTauri, libraryFile, settings } from './store.js';
 
 const AUDIO_EXTENSIONS = ['mp3', 'flac', 'wav', 'ogg', 'm4a'];
-const ROW_HEIGHT = 46;
+let ROW_HEIGHT = 46;
 const COVER_CACHE_LIMIT = 24;
 const UPNEXT_LIMIT = 8;
 const UNKNOWN_ARTIST = 'Неизвестный исполнитель';
@@ -71,16 +77,23 @@ function paintRange(input) {
 }
 
 const library = new Library();
-const player = new Player({
-  resolve: (path) => library.get(path),
-  toSrc: (path) => (isTauri ? convertFileSrc(path) : path),
-});
+const player = isTauri
+  ? new NativePlayer({ resolve: (path) => library.get(path) })
+  : new Player({
+      resolve: (path) => library.get(path),
+      toSrc: (path) => path,
+    });
 
 let folders = [];
 let files = [];
 let unavailableRoots = new Set();
 let selectedPath = null;
+let bindOverrides = {};
+const isBind = (event, id, options) => settings.get('bindsOn') !== false && matchesBind(event, id, bindOverrides, options);
+let selectedSet = new Set();
+let anchorPath = null;
 let currentView = 'library';
+let settingsUsage = null;
 let uiSuspended = false;
 let scanning = false;
 let seeking = false;
@@ -102,7 +115,9 @@ const dom = {
   queueScroll: $('queue-scroll'),
 };
 
-function toast(message, { type = 'info', action = null, timeout } = {}) {
+function toast(message, { type = 'info', action = null, timeout, voice = null } = {}) {
+  if (voice) playVoice(voice);
+  else if (type === 'error') playVoice('error');
   const node = el('div', `toast glass toast--${type}`);
   node.setAttribute('role', type === 'error' ? 'alert' : 'status');
 
@@ -277,7 +292,7 @@ function fillTrackRow(row, track, index) {
   album.textContent = track.album || '-';
   time.textContent = formatDuration(track.duration);
 
-  const selected = track.path === selectedPath;
+  const selected = selectedSet.size > 0 ? selectedSet.has(track.path) : track.path === selectedPath;
   row.classList.toggle('is-current', track.path === player.current?.path);
   row.classList.toggle('is-selected', selected);
   row.setAttribute('aria-selected', String(selected));
@@ -291,6 +306,11 @@ const trackList = new VirtualList(dom.trackList, {
 
 function renderLibrary() {
   if (uiSuspended) return;
+  if (selectedSet.size > 0) {
+    const present = new Set(library.view.map((track) => track.path));
+    for (const path of [...selectedSet]) if (!present.has(path)) selectedSet.delete(path);
+    renderSelectionBar();
+  }
   trackList.setItems(library.view);
 
   const total = library.size;
@@ -307,7 +327,7 @@ function renderLibrary() {
   if (total === 0) {
     $('empty-title').textContent = 'Здесь пока тихо';
     $('empty-text').textContent =
-      'Добавьте папку с музыкой, и SpaGlo соберёт библиотеку: mp3, flac, wav, ogg и m4a.';
+      'Добавьте папку с музыкой. Подойдут mp3, flac, wav, ogg и m4a.';
     $('empty-actions').hidden = false;
   } else if (shown === 0) {
     $('empty-title').textContent = 'Ничего не найдено';
@@ -375,12 +395,58 @@ dom.searchClear.addEventListener('click', () => {
   dom.search.focus();
 });
 
-function selectIndex(index, { scroll = false } = {}) {
+function renderSelectionBar() {
+  const count = selectedSet.size;
+  $('sel-bar').hidden = count < 2;
+  if (count >= 2) $('sel-count').textContent = `Выбрано: ${formatCount(count)} ${tracksWord(count)}`;
+}
+
+function setSelection(paths, { cursor, anchor } = {}) {
+  selectedSet = new Set(paths);
+  if (cursor !== undefined) selectedPath = cursor;
+  if (anchor !== undefined) anchorPath = anchor;
+  trackList.refresh();
+  renderSelectionBar();
+}
+
+function selectedTracks() {
+  return library.view.filter((track) => selectedSet.has(track.path));
+}
+
+function selectIndex(index, { scroll = false, extend = false } = {}) {
   const track = library.view[index];
   if (!track) return;
-  selectedPath = track.path;
+  if (extend) {
+    const from = library.view.findIndex((item) => item.path === anchorPath);
+    const start = from < 0 ? index : from;
+    const [low, high] = start < index ? [start, index] : [index, start];
+    setSelection(
+      library.view.slice(low, high + 1).map((item) => item.path),
+      { cursor: track.path },
+    );
+  } else {
+    setSelection([track.path], { cursor: track.path, anchor: track.path });
+  }
   if (scroll) trackList.scrollToIndex(index);
-  trackList.refresh();
+}
+
+function addManyToQueue(tracks, { next = false } = {}) {
+  if (tracks.length === 0) return;
+  player.enqueue(
+    tracks.map((track) => track.path),
+    { next },
+  );
+  toast(
+    next
+      ? `Сыграют следующими: ${formatCount(tracks.length)} ${tracksWord(tracks.length)}`
+      : `В очередь добавлено: ${formatCount(tracks.length)} ${tracksWord(tracks.length)}`,
+  );
+}
+
+function removeMany(tracks) {
+  const paths = tracks.map((track) => track.path);
+  removeTracks(paths);
+  toast(`Убрано из библиотеки: ${formatCount(paths.length)} ${tracksWord(paths.length)}. Файлы на диске не тронуты`);
 }
 
 function playFromLibrary(path) {
@@ -398,6 +464,8 @@ function removeTracks(paths) {
   if (removed.size === 0) return;
   files = files.filter((file) => !removed.has(file));
   if (removed.has(selectedPath)) selectedPath = null;
+  for (const path of removed) selectedSet.delete(path);
+  renderSelectionBar();
   player.forget(removed);
   saveLibrary();
   renderLibrary();
@@ -411,7 +479,17 @@ dom.trackList.addEventListener('click', (event) => {
     addToQueue(library.view[index]);
     return;
   }
-  selectIndex(index);
+  if (event.shiftKey) {
+    selectIndex(index, { extend: true });
+  } else if (event.ctrlKey || event.metaKey) {
+    const path = library.view[index].path;
+    const next = new Set(selectedSet.size > 0 ? selectedSet : selectedPath ? [selectedPath] : []);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    setSelection([...next], { cursor: path, anchor: path });
+  } else {
+    selectIndex(index);
+  }
 });
 
 dom.trackList.addEventListener('dblclick', (event) => {
@@ -424,7 +502,19 @@ dom.trackList.addEventListener('contextmenu', (event) => {
   const index = trackList.indexFromEvent(event);
   if (index < 0) return;
   const track = library.view[index];
-  selectIndex(index);
+  if (!selectedSet.has(track.path)) selectIndex(index);
+
+  if (selectedSet.size > 1) {
+    const tracks = selectedTracks();
+    openMenu(event.clientX, event.clientY, [
+      { label: `Играть следующими (${tracks.length})`, icon: 'next', onClick: () => addManyToQueue(tracks, { next: true }) },
+      { label: `Добавить в очередь (${tracks.length})`, icon: 'queue', onClick: () => addManyToQueue(tracks) },
+      { label: `Добавить в плейлист… (${tracks.length})`, icon: 'plus', onClick: () => addToPlaylistDialog(tracks.map((item) => item.path)) },
+      null,
+      { label: `Убрать из библиотеки (${tracks.length})`, icon: 'trash', danger: true, onClick: () => removeMany(tracks) },
+    ]);
+    return;
+  }
 
   openMenu(event.clientX, event.clientY, [
     { label: 'Воспроизвести', icon: 'play', onClick: () => playFromLibrary(track.path) },
@@ -446,45 +536,51 @@ dom.trackList.addEventListener('contextmenu', (event) => {
 
 dom.trackList.addEventListener('scroll', closeMenu, { passive: true });
 
+$('sel-queue').addEventListener('click', () => addManyToQueue(selectedTracks()));
+$('sel-next').addEventListener('click', () => addManyToQueue(selectedTracks(), { next: true }));
+$('sel-playlist').addEventListener('click', () => addToPlaylistDialog(selectedTracks().map((track) => track.path)));
+$('sel-remove').addEventListener('click', () => removeMany(selectedTracks()));
+$('sel-clear').addEventListener('click', () => setSelection(selectedPath ? [selectedPath] : []));
+
 dom.trackList.addEventListener('keydown', (event) => {
   const count = library.view.length;
   if (count === 0) return;
+
+  if (isBind(event, 'list-all')) {
+    event.preventDefault();
+    setSelection(
+      library.view.map((track) => track.path),
+      { cursor: selectedPath, anchor: library.view[0].path },
+    );
+    return;
+  }
+  if (isBind(event, 'list-clear') && selectedSet.size > 1) {
+    event.preventDefault();
+    setSelection(selectedPath ? [selectedPath] : []);
+    return;
+  }
 
   const current = library.view.findIndex((track) => track.path === selectedPath);
   const page = Math.max(1, Math.floor(dom.trackList.clientHeight / ROW_HEIGHT) - 1);
   let target = null;
 
-  switch (event.key) {
-    case 'ArrowDown':
-      target = current < 0 ? 0 : Math.min(count - 1, current + 1);
-      break;
-    case 'ArrowUp':
-      target = current < 0 ? 0 : Math.max(0, current - 1);
-      break;
-    case 'PageDown':
-      target = Math.min(count - 1, Math.max(0, current) + page);
-      break;
-    case 'PageUp':
-      target = Math.max(0, Math.max(0, current) - page);
-      break;
-    case 'Home':
-      target = 0;
-      break;
-    case 'End':
-      target = count - 1;
-      break;
-    case 'Enter':
-      if (current >= 0) {
-        event.preventDefault();
-        playFromLibrary(library.view[current].path);
-      }
-      return;
-    default:
-      return;
-  }
+  const hit = (id) => isBind(event, id, { ignoreShift: true });
+  if (hit('list-down')) target = current < 0 ? 0 : Math.min(count - 1, current + 1);
+  else if (hit('list-up')) target = current < 0 ? 0 : Math.max(0, current - 1);
+  else if (hit('list-pagedown')) target = Math.min(count - 1, Math.max(0, current) + page);
+  else if (hit('list-pageup')) target = Math.max(0, Math.max(0, current) - page);
+  else if (hit('list-home')) target = 0;
+  else if (hit('list-end')) target = count - 1;
+  else if (hit('list-play')) {
+    if (current >= 0) {
+      event.preventDefault();
+      playFromLibrary(library.view[current].path);
+    }
+    return;
+  } else return;
 
   event.preventDefault();
-  selectIndex(target, { scroll: true });
+  selectIndex(target, { scroll: true, extend: event.shiftKey });
 });
 
 function saveLibrary() {
@@ -499,7 +595,7 @@ function setScanning(active) {
   dom.scan.classList.add('is-indeterminate');
   dom.scanLabel.textContent = 'Поиск аудиофайлов…';
   dom.scanFill.style.width = '';
-  for (const id of ['add-folder', 'add-files', 'empty-add-folder', 'empty-add-files', 'settings-add-folder']) {
+  for (const id of ['empty-add-folder', 'empty-add-files', 'settings-add-folder', 'settings-add-files']) {
     $(id).disabled = active;
   }
   renderSettings();
@@ -647,10 +743,10 @@ async function addFiles() {
   await scan(picked);
 }
 
-for (const id of ['add-folder', 'empty-add-folder', 'settings-add-folder']) {
+for (const id of ['empty-add-folder', 'settings-add-folder']) {
   $(id).addEventListener('click', addFolders);
 }
-for (const id of ['add-files', 'empty-add-files']) {
+for (const id of ['settings-add-files', 'empty-add-files']) {
   $(id).addEventListener('click', addFiles);
 }
 
@@ -672,7 +768,6 @@ async function updateCover() {
   const track = player.current;
   const request = ++coverRequest;
   if (uiSuspended) {
-    updateMediaMetadata(track, null);
     return;
   }
   let url = null;
@@ -709,12 +804,13 @@ async function updateCover() {
     placeholder.toggleAttribute('hidden', Boolean(url));
   }
 
-  updateMediaMetadata(track, url);
+  currentCoverUrl = url;
+  refreshTint();
 }
 
 function startLibrary() {
   if (library.size === 0) {
-    toast('Сначала добавьте музыку в библиотеку');
+    toast('Сначала добавьте музыку в библиотеку', { voice: 'add-music' });
     return;
   }
   const paths = library.view.length > 0 ? library.visiblePaths() : library.tracks.map((track) => track.path);
@@ -751,9 +847,6 @@ function renderPlayState() {
   $('btn-play').setAttribute('aria-label', label);
   document.body.classList.toggle('is-playing', playing);
 
-  if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = playing ? 'playing' : player.current ? 'paused' : 'none';
-  }
 }
 
 function renderModes() {
@@ -929,17 +1022,17 @@ dom.queueList.addEventListener('keydown', (event) => {
   if (!item || event.target !== item) return;
   const index = Number(item.dataset.index);
 
-  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+  if (isBind(event, 'move-up') || isBind(event, 'move-down')) {
     event.preventDefault();
-    const target = index + (event.key === 'ArrowUp' ? -1 : 1);
+    const target = index + (isBind(event, 'move-up') ? -1 : 1);
     if (target < 0 || target >= player.queue.length) return;
     player.moveInQueue(index, target);
     dom.queueList.children[target]?.focus();
-  } else if (event.key === 'Delete') {
+  } else if (isBind(event, 'item-remove')) {
     event.preventDefault();
     player.removeFromQueue(index);
     (dom.queueList.children[index] ?? dom.queueList.lastElementChild)?.focus();
-  } else if (event.key === 'Enter') {
+  } else if (isBind(event, 'item-play')) {
     event.preventDefault();
     player.playFromQueue(index);
   }
@@ -1011,6 +1104,7 @@ makeSortable(dom.queueList, dom.queueScroll, (from, to) => player.moveInQueue(fr
 function renderSettings() {
   if (uiSuspended) return;
   if (currentView !== 'settings') return;
+  renderWallpaperState();
 
   const rows = folders.map((folder) => {
     const row = el('li');
@@ -1049,9 +1143,12 @@ function renderSettings() {
 
   $('settings-rescan').disabled = scanning || folders.length + files.length === 0;
   $('settings-clear').disabled = scanning || (library.size === 0 && folders.length === 0);
-  $('setting-media-keys').checked = Boolean(settings.get('mediaKeys'));
   renderUiControls();
-  if (!$('usage-panel').firstChild) $('usage-panel').append(buildUsagePanel().root);
+  if (!settingsUsage) {
+    settingsUsage = buildUsagePanel();
+    $('usage-panel').append(settingsUsage.root);
+  }
+  if (settingsUsage.age() > 8000) settingsUsage.measure();
 }
 
 function removeFolder(folder) {
@@ -1077,7 +1174,7 @@ $('settings-rescan').addEventListener('click', () => scan([...folders, ...files]
 $('settings-clear').addEventListener('click', () => {
   openModal({
     title: 'Очистить библиотеку?',
-    body: `SpaGlo забудет все папки и треки (${formatCount(library.size)}), очередь тоже очистится. Файлы на диске останутся на месте.`,
+    body: `SpaGlo забудет все папки и треки (${formatCount(library.size)}), очередь тоже сбросится. Файлы на диске останутся.`,
     actions: [
       { label: 'Отмена' },
       {
@@ -1099,11 +1196,6 @@ $('settings-clear').addEventListener('click', () => {
       },
     ],
   });
-});
-
-$('setting-media-keys').addEventListener('change', (event) => {
-  settings.set('mediaKeys', event.target.checked);
-  setMediaKeys(event.target.checked);
 });
 
 const VIDEO_EXTENSIONS = ['mp4', 'm4v', 'mov', 'webm'];
@@ -1222,7 +1314,7 @@ const fileNameOf = (path) => path.split(/[\\/]/).pop() ?? path;
 function renderWallpaperState() {
   $('wallpaper-autopause').checked = settings.get('wallpaperAutopause') !== false;
   const active = settings.get('wallpaperPath');
-  $('wallpaper-toggle').textContent = wallpaperRunning ? 'Выключить' : 'Включить';
+  $('wallpaper-toggle').checked = wallpaperRunning;
   $('wallpaper-toggle').disabled = !isTauri || (!wallpaperRunning && !active);
   $('wallpaper-pick').disabled = !isTauri;
   for (const tile of wallpaperGrid.children) {
@@ -1397,6 +1489,7 @@ $('wallpaper-pick-folder').addEventListener('click', async () => {
   wallpaperFolders = [...wallpaperFolders, ...fresh];
   wallpaperExcluded = wallpaperExcluded.filter((path) => !fresh.some((folder) => isInside(path, folder)));
   saveWallpapers();
+  await syncWallpaperFolders();
   await renderWallpaper();
   const added = wallpapers.length - before;
   toast(added > 0 ? `Из папки добавлено видео: ${formatCount(added)}` : 'В папке не нашлось видео (mp4, m4v, mov, webm)');
@@ -1408,7 +1501,23 @@ $('wallpaper-folders').addEventListener('click', (event) => {
   if (button) removeWallpaperFolder(button.dataset.folder);
 });
 
-$('wallpaper-toggle').addEventListener('click', toggleWallpaper);
+$('wallpaper-toggle').addEventListener('change', async () => {
+  await toggleWallpaper();
+  renderWallpaperState();
+});
+
+$('wallpaper-rescan').addEventListener('click', async () => {
+  if (!requireApp()) return;
+  if (wallpaperFolders.length === 0) {
+    toast('Папок с видео пока нет');
+    return;
+  }
+  const before = wallpapers.length;
+  await syncWallpaperFolders();
+  const added = wallpapers.length - before;
+  toast(added > 0 ? `Найдено новых видео: ${formatCount(added)}` : 'Новых видео не нашлось');
+  if (currentView === 'wallpaper') renderWallpaper();
+});
 
 $('wallpaper-autopause').addEventListener('change', (event) => {
   settings.set('wallpaperAutopause', event.target.checked);
@@ -1425,10 +1534,10 @@ wallpaperGrid.addEventListener('click', (event) => {
 wallpaperGrid.addEventListener('keydown', (event) => {
   const tile = event.target.closest('.wall-tile');
   if (!tile || event.target !== tile) return;
-  if (event.key === 'Enter' && !tile.classList.contains('is-missing')) {
+  if (isBind(event, 'item-play') && !tile.classList.contains('is-missing')) {
     event.preventDefault();
     activateWallpaper(tile.dataset.path);
-  } else if (event.key === 'Delete') {
+  } else if (isBind(event, 'item-remove')) {
     event.preventDefault();
     removeWallpaper(tile.dataset.path);
   }
@@ -1436,9 +1545,187 @@ wallpaperGrid.addEventListener('keydown', (event) => {
 
 let ui = { ...DEFAULT_UI };
 
+let coverTint = null;
+let currentCoverUrl = null;
+
+let blurUrl = null;
+
+function setBlurBackground(url) {
+  const layers = document.querySelectorAll('#app-bg i');
+  if (!url) {
+    blurUrl = null;
+    for (const layer of layers) layer.classList.remove('is-on');
+    setTimeout(() => {
+      for (const layer of layers) if (!layer.classList.contains('is-on')) layer.style.backgroundImage = '';
+    }, 900);
+    return;
+  }
+  if (url === blurUrl) return;
+  blurUrl = url;
+  const next = layers[0].classList.contains('is-on') ? layers[1] : layers[0];
+  const previous = next === layers[0] ? layers[1] : layers[0];
+  next.style.backgroundImage = `url("${url}")`;
+  next.classList.add('is-on');
+  previous.classList.remove('is-on');
+  setTimeout(() => {
+    if (!previous.classList.contains('is-on')) previous.style.backgroundImage = '';
+  }, 900);
+}
+
+function applyTint() {
+  if (!ui.adapt || !coverTint) return;
+  applyColors(
+    ui.adaptAccent ? coverTint.accent : accentValue(ui),
+    ui.adaptBg ? coverTint.background : backgroundValue(ui),
+  );
+}
+
+function dominantColor(url) {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onerror = () => resolve(null);
+    image.onload = () => {
+      try {
+        const size = 32;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(image, 0, 0, size, size);
+        const { data } = context.getImageData(0, 0, size, size);
+        const buckets = new Map();
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          if (data[i + 3] < 128) continue;
+          const max = Math.max(r, g, b);
+          const min = Math.min(r, g, b);
+          const lightness = (max + min) / 510;
+          if (lightness < 0.08 || lightness > 0.95) continue;
+          const saturation = max === 0 ? 0 : (max - min) / max;
+          const weight = 0.15 + saturation * saturation;
+          const key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+          const bucket = buckets.get(key) ?? { weight: 0, r: 0, g: 0, b: 0 };
+          bucket.weight += weight;
+          bucket.r += r * weight;
+          bucket.g += g * weight;
+          bucket.b += b * weight;
+          buckets.set(key, bucket);
+        }
+        let best = null;
+        for (const bucket of buckets.values()) {
+          if (!best || bucket.weight > best.weight) best = bucket;
+        }
+        resolve(best ? [best.r / best.weight, best.g / best.weight, best.b / best.weight] : null);
+      } catch {
+        resolve(null);
+      }
+    };
+    image.src = url;
+  });
+}
+
+async function refreshTint() {
+  if (!ui.adapt || !currentCoverUrl) {
+    coverTint = null;
+    applyUiStyles(ui);
+    setBlurBackground(null);
+    return;
+  }
+  const url = currentCoverUrl;
+  setBlurBackground(ui.adaptBlur ? url : null);
+  if (!ui.adaptAccent && !ui.adaptBg) {
+    coverTint = null;
+    applyUiStyles(ui);
+    return;
+  }
+  const rgb = await dominantColor(url);
+  if (url !== currentCoverUrl || !ui.adapt) return;
+  coverTint = rgb ? tintFromColor(rgb) : null;
+  applyUiStyles(ui);
+  applyTint();
+}
+
+function setupTitlebar() {
+  if (!isTauri) return;
+  document.documentElement.dataset.chrome = 'custom';
+  const win = getCurrentWindow();
+  const shape = $('win-max-shape');
+  const paint = async () => {
+    const maximized = await win.isMaximized().catch(() => false);
+    $('win-max').title = maximized ? 'Восстановить' : 'Развернуть';
+    shape.setAttribute('x', maximized ? '3.5' : '2.5');
+    shape.setAttribute('y', maximized ? '1.5' : '2.5');
+    $('win-max').classList.toggle('is-maximized', maximized);
+  };
+  $('win-min').addEventListener('click', () => win.minimize());
+  $('win-max').addEventListener('click', () => win.toggleMaximize());
+  $('win-close').addEventListener('click', () => win.close());
+  win.onResized(paint).catch(() => {});
+  paint();
+}
+
+let miniShown = null;
+
+function updateMini() {
+  const mini = window.innerWidth < 660 || window.innerHeight < 420;
+  document.documentElement.dataset.mini = mini ? 'on' : 'off';
+  if (mini === miniShown) return;
+  miniShown = mini;
+  const footer = document.querySelector('.player');
+  if (mini) footer.setAttribute('data-tauri-drag-region', '');
+  else footer.removeAttribute('data-tauri-drag-region');
+  if (isTauri) getCurrentWindow().setAlwaysOnTop(mini && Boolean(settings.get('miniPin'))).catch(() => {});
+}
+
+$('mini-pin').addEventListener('click', () => {
+  const pinned = !settings.get('miniPin');
+  settings.set('miniPin', pinned);
+  $('mini-pin').setAttribute('aria-pressed', String(pinned));
+  $('mini-pin').title = pinned ? 'Открепить' : 'Закрепить поверх окон';
+  if (isTauri) getCurrentWindow().setAlwaysOnTop(pinned).catch(() => {});
+});
+
+window.addEventListener('resize', updateMini);
+
+$('mini-expand').addEventListener('click', async () => {
+  if (!isTauri) return;
+  const { LogicalSize } = await import('@tauri-apps/api/dpi');
+  const win = getCurrentWindow();
+  if (await win.isMaximized()) await win.unmaximize();
+  await win.setSize(new LogicalSize(1180, 760));
+});
+
+let zoomShown = null;
+let zoomRun = 0;
+
+async function animateZoom(target) {
+  const run = ++zoomRun;
+  const webview = getCurrentWebview();
+  const from = zoomShown ?? target;
+  if (zoomShown === null || !ui.anim || !ui.animZoom || Math.abs(target - from) < 0.001) {
+    zoomShown = target;
+    webview.setZoom(target).catch(() => {});
+    return;
+  }
+  const started = performance.now();
+  const duration = 280;
+  while (run === zoomRun) {
+    const t = Math.min(1, (performance.now() - started) / duration);
+    zoomShown = from + (target - from) * (1 - (1 - t) ** 3);
+    await webview.setZoom(zoomShown).catch(() => {});
+    if (t >= 1) {
+      zoomShown = target;
+      break;
+    }
+  }
+}
+
 function applyUi() {
   applyUiStyles(ui);
-  if (isTauri) getCurrentWebview().setZoom(ui.zoom).catch(() => {});
+  applyTint();
+  if (isTauri && ui.zoom !== zoomShown) animateZoom(ui.zoom);
 }
 
 function setUi(patch, { rerender = true } = {}) {
@@ -1520,11 +1807,330 @@ function renderUiControls() {
     (radius) => setUi({ radius }),
   );
   $('ui-anim').checked = ui.anim;
+  for (const key of ANIM_KEYS) $(`ui-${key}`).checked = ui[key];
+  const animOpen = Boolean(settings.get('animOpen'));
+  $('anim-box').classList.toggle('is-open', animOpen);
+  $('anim-toggle').setAttribute('aria-expanded', String(animOpen));
+  $('anim-box').classList.toggle('is-off', !ui.anim);
+  $('ui-glass').checked = ui.glass;
+  $('ui-glass-row').hidden = !ui.glass;
+  segmentGroup(
+    $('ui-glass-style'),
+    GLASS_STYLES.map((item) => ({ id: item.id, label: item.name })),
+    ui.glassStyle,
+    (glassStyle) => setUi({ glassStyle }),
+  );
+  $('voice-on').checked = Boolean(settings.get('voiceOn'));
+  renderSidebarToggle();
+  renderCalSettings();
+  $('ui-adapt').checked = ui.adapt;
+  $('ui-adapt-accent').checked = ui.adaptAccent;
+  $('ui-adapt-bg').checked = ui.adaptBg;
+  $('ui-adapt-blur').checked = ui.adaptBlur;
+  const amount = $('ui-blur-amount');
+  const brightness = $('ui-blur-opacity');
+  amount.value = String(ui.blurAmount);
+  brightness.value = String(Math.round(ui.blurOpacity * 100));
+  paintRange(amount);
+  paintRange(brightness);
+  const open = Boolean(settings.get('adaptOpen'));
+  $('adapt').classList.toggle('is-open', open);
+  $('adapt-toggle').setAttribute('aria-expanded', String(open));
+  $('adapt').classList.toggle('is-off', !ui.adapt);
   renderOnbAccent();
   $('setting-background').checked = Boolean(settings.get('background'));
 }
 
+const ANIM_KEYS = ['animViews', 'animBlur', 'animFold', 'animZoom', 'animHover', 'animColor'];
 $('ui-anim').addEventListener('change', (event) => setUi({ anim: event.target.checked }));
+for (const key of ANIM_KEYS) {
+  $(`ui-${key}`).addEventListener('change', (event) => setUi({ [key]: event.target.checked }));
+}
+$('anim-toggle').addEventListener('click', () => {
+  const open = !settings.get('animOpen');
+  settings.set('animOpen', open);
+  $('anim-box').classList.toggle('is-open', open);
+  $('anim-toggle').setAttribute('aria-expanded', String(open));
+});
+$('ui-glass').addEventListener('change', (event) => setUi({ glass: event.target.checked }));
+
+let layout = normalizeLayout(null);
+
+function applyLayoutNow() {
+  applyLayout(layout, {
+    onRowHeight: (height) => {
+      ROW_HEIGHT = height;
+      trackList.setRowHeight(height);
+    },
+  });
+}
+
+function setLayout(patch) {
+  layout = normalizeLayout({ ...layout, ...patch });
+  settings.set('layout', layout);
+  applyLayoutNow();
+  renderLayoutControls();
+}
+
+function layoutSwitch(title, checked, onChange) {
+  const row = el('label', 'switch-row');
+  const text = el('span', 'switch-row__text');
+  text.append(el('span', 'switch-row__title', title));
+  const input = el('input', 'switch');
+  input.type = 'checkbox';
+  input.checked = checked;
+  input.addEventListener('change', () => onChange(input.checked));
+  row.append(text, input);
+  return row;
+}
+
+function layoutChoice(title, key) {
+  const row = el('div', 'opt-row');
+  row.append(el('span', 'opt-row__title', title));
+  const group = el('div', 'segmented');
+  group.setAttribute('role', 'group');
+  segmentGroup(
+    group,
+    CHOICES[key].map((item) => ({ id: item.id, label: item.label })),
+    layout[key],
+    (id) => setLayout({ [key]: id }),
+  );
+  row.append(group);
+  return row;
+}
+
+function renderLayoutControls() {
+  const list = $('layout-list');
+  list.replaceChildren();
+  const section = (title) => list.append(el('h3', 'sub-title', title));
+
+  section('Расположение');
+  list.append(layoutChoice('Боковая панель', 'side'), layoutChoice('Плеер', 'player'));
+
+  section('Размеры');
+  list.append(
+    layoutChoice('Ширина боковой панели', 'sideWidth'),
+    layoutChoice('Отступы', 'density'),
+    layoutChoice('Строки треков', 'rows'),
+    layoutChoice('Заголовки', 'titleSize'),
+  );
+
+  section('Разделы в боковой панели');
+  layout.navOrder.forEach((id, index) => {
+    const item = NAV_ITEMS.find((entry) => entry.id === id);
+    const row = el('div', 'layout-nav');
+    row.append(el('span', 'layout-nav__name', item.label));
+    const tools = el('span', 'layout-nav__tools');
+    for (const [delta, name, label] of [
+      [-1, 'chevron', 'Выше'],
+      [1, 'chevron', 'Ниже'],
+    ]) {
+      const button = el('button', 'icon-btn icon-btn--sm');
+      button.type = 'button';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.disabled = index + delta < 0 || index + delta >= layout.navOrder.length;
+      const glyph = icon(name, 'icon--sm');
+      if (delta < 0) glyph.style.transform = 'rotate(180deg)';
+      button.append(glyph);
+      button.addEventListener('click', () => {
+        const next = [...layout.navOrder];
+        [next[index], next[index + delta]] = [next[index + delta], next[index]];
+        setLayout({ navOrder: next });
+      });
+      tools.append(button);
+    }
+    if (!item.locked) {
+      const input = el('input', 'switch');
+      input.type = 'checkbox';
+      input.checked = !layout.navHidden.includes(id);
+      input.setAttribute('aria-label', `Показывать: ${item.label}`);
+      input.addEventListener('change', () => {
+        const hidden = new Set(layout.navHidden);
+        if (input.checked) hidden.delete(id);
+        else hidden.add(id);
+        setLayout({ navHidden: [...hidden] });
+      });
+      tools.append(input);
+    }
+    row.append(tools);
+    list.append(row);
+  });
+
+  let group = null;
+  for (const toggle of TOGGLES) {
+    if (toggle.group !== group) {
+      group = toggle.group;
+      section(group);
+    }
+    list.append(layoutSwitch(toggle.label, layout[toggle.key], (value) => setLayout({ [toggle.key]: value })));
+  }
+}
+
+$('layout-reset').addEventListener('click', () => {
+  layout = normalizeLayout(null);
+  settings.set('layout', layout);
+  applyLayoutNow();
+  renderLayoutControls();
+  toast('Интерфейс вернулся к стандартному');
+});
+
+function saveBinds() {
+  settings.set('binds', bindOverrides);
+  renderBinds();
+}
+
+function renderBinds() {
+  const list = $('binds-list');
+  $('binds-on').checked = settings.get('bindsOn') !== false;
+  list.classList.toggle('is-off', settings.get('bindsOn') === false);
+  list.replaceChildren();
+  let group = null;
+  for (const action of BIND_ACTIONS) {
+    if (action.group !== group) {
+      group = action.group;
+      list.append(el('h3', 'sub-title', group));
+    }
+    const combo = bindOf(action.id, bindOverrides);
+    const row = el('div', 'bind-row');
+    const chip = el('button', 'bind-chip', formatCombo(combo));
+    chip.type = 'button';
+    chip.classList.toggle('is-empty', !combo);
+    chip.title = 'Нажмите, потом сочетание клавиш';
+    chip.addEventListener('click', () => captureBind(action.id, chip));
+    const keys = el('span', 'bind-row__keys');
+    keys.append(chip);
+    if (combo) {
+      const clear = el('button', 'icon-btn icon-btn--sm');
+      clear.type = 'button';
+      clear.title = 'Убрать бинд';
+      clear.setAttribute('aria-label', 'Убрать бинд');
+      clear.append(icon('close', 'icon--sm'));
+      clear.addEventListener('click', () => {
+        bindOverrides = { ...bindOverrides, [action.id]: '' };
+        saveBinds();
+      });
+      keys.append(clear);
+    }
+    if (action.id in bindOverrides) {
+      const reset = el('button', 'icon-btn icon-btn--sm');
+      reset.type = 'button';
+      reset.title = 'Вернуть по умолчанию';
+      reset.setAttribute('aria-label', 'Вернуть по умолчанию');
+      reset.append(icon('refresh', 'icon--sm'));
+      reset.addEventListener('click', () => {
+        const next = { ...bindOverrides };
+        delete next[action.id];
+        bindOverrides = next;
+        saveBinds();
+      });
+      keys.append(reset);
+    }
+    row.append(el('span', 'bind-row__name', action.label), keys);
+    list.append(row);
+  }
+}
+
+function captureBind(id, chip) {
+  chip.textContent = 'Нажмите сочетание…';
+  chip.classList.add('is-capturing');
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    document.removeEventListener('keydown', onKey, true);
+    chip.removeEventListener('blur', finish);
+    renderBinds();
+  };
+  const onKey = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      finish();
+      return;
+    }
+    const combo = comboFromEvent(event);
+    if (!combo) return;
+    const clash = findConflict(id, combo, bindOverrides);
+    if (clash) {
+      toast(`Это сочетание уже занято: ${clash.label}`, { type: 'error' });
+      return;
+    }
+    const base = BIND_ACTIONS.find((action) => action.id === id).combo;
+    const next = { ...bindOverrides };
+    if (combo === base) delete next[id];
+    else next[id] = combo;
+    bindOverrides = next;
+    settings.set('binds', bindOverrides);
+    finish();
+  };
+  document.addEventListener('keydown', onKey, true);
+  chip.addEventListener('blur', finish);
+}
+
+$('binds-on').addEventListener('change', (event) => {
+  settings.set('bindsOn', event.target.checked);
+  renderBinds();
+});
+
+$('binds-reset').addEventListener('click', () => {
+  bindOverrides = {};
+  saveBinds();
+  toast('Бинды вернулись к стандартным');
+});
+
+$('voice-on').addEventListener('change', (event) => {
+  settings.set('voiceOn', event.target.checked);
+  setVoiceEnabled(event.target.checked);
+});
+
+function renderSidebarToggle() {
+  const label = ui.compact ? 'Развернуть панель' : 'Свернуть панель';
+  $('sidebar-toggle').title = label;
+  $('sidebar-toggle').setAttribute('aria-label', label);
+  for (const item of document.querySelectorAll('.nav-item')) {
+    item.title = ui.compact ? item.querySelector('span')?.textContent ?? '' : '';
+  }
+}
+
+$('sidebar-toggle').addEventListener('click', () => {
+  const sidebar = document.querySelector('.sidebar');
+  if (ui.anim && ui.animBlur) {
+    sidebar.classList.remove('is-morphing');
+    void sidebar.offsetWidth;
+    sidebar.classList.add('is-morphing');
+    setTimeout(() => sidebar.classList.remove('is-morphing'), 460);
+  }
+  setUi({ compact: !ui.compact });
+});
+$('ui-adapt').addEventListener('change', (event) => {
+  setUi({ adapt: event.target.checked });
+  refreshTint();
+});
+for (const [id, key] of [
+  ['ui-adapt-accent', 'adaptAccent'],
+  ['ui-adapt-bg', 'adaptBg'],
+  ['ui-adapt-blur', 'adaptBlur'],
+]) {
+  $(id).addEventListener('change', (event) => {
+    setUi({ [key]: event.target.checked });
+    refreshTint();
+  });
+}
+$('ui-blur-amount').addEventListener('input', (event) => {
+  paintRange(event.target);
+  setUi({ blurAmount: Number(event.target.value) }, { rerender: false });
+});
+$('ui-blur-opacity').addEventListener('input', (event) => {
+  paintRange(event.target);
+  setUi({ blurOpacity: Number(event.target.value) / 100 }, { rerender: false });
+});
+$('adapt-toggle').addEventListener('click', () => {
+  const open = !settings.get('adaptOpen');
+  settings.set('adaptOpen', open);
+  $('adapt').classList.toggle('is-open', open);
+  $('adapt-toggle').setAttribute('aria-expanded', String(open));
+});
 $('ui-reset').addEventListener('click', () => setUi({ ...DEFAULT_UI }));
 
 async function applyBackgroundMode(enabled) {
@@ -1543,142 +2149,175 @@ $('setting-background').addEventListener('change', (event) => {
   applyBackgroundMode(event.target.checked);
 });
 
+const settingsCards = [];
+
+function setupSettingsFold() {
+  const opened = new Set(Array.isArray(settings.get('settingsOpen')) ? settings.get('settingsOpen') : []);
+  for (const card of document.querySelectorAll('#settings-scroll > .card')) {
+    const title = card.querySelector('h2')?.textContent.trim() ?? '';
+    const body = el('div', 'card__body');
+    const inner = el('div', 'card__inner');
+    while (card.firstChild) inner.append(card.firstChild);
+    body.append(inner);
+    const fold = el('button', 'card__fold');
+    fold.type = 'button';
+    fold.append(icon('chevron', 'icon--sm'), el('span', 'card__fold-title', title));
+    card.classList.add('card--fold');
+    card.append(fold, body);
+    const item = { card, title, fold, open: opened.has(title) };
+    const paint = () => {
+      const show = item.open;
+      card.classList.toggle('is-open', show);
+      fold.setAttribute('aria-expanded', String(show));
+    };
+    item.paint = paint;
+    fold.addEventListener('click', () => {
+      item.open = !item.open;
+      settings.set('settingsOpen', settingsCards.filter((entry) => entry.open).map((entry) => entry.title));
+      paint();
+    });
+    settingsCards.push(item);
+    paint();
+  }
+}
+
 const onbSteps = [
-  { title: 'Добро пожаловать в SpaGlo', render: renderOnbIntro },
-  { title: 'Как это работает', render: renderOnbHow },
-  { title: 'Насколько он лёгкий', render: renderOnbUsage },
-  { title: 'Быстрая настройка', render: renderOnbSetup },
+  { title: 'Добро пожаловать', render: renderOnbIntro },
+  { title: 'Из чего состоит', render: renderOnbHow },
+  { title: 'Нагрузка', render: renderOnbUsage },
+  { title: 'Настройка', render: renderOnbSetup },
 ];
 let onbIndex = 0;
 
-function onbList(items) {
-  const list = el('ul', 'onb__list');
-  for (const text of items) list.append(el('li', '', text));
-  return list;
+function onbTile(name, text, index) {
+  const tile = el('div', 'onb-tile');
+  tile.style.setProperty('--i', String(index));
+  tile.append(icon(name, 'icon--lg'), el('span', 'onb-tile__text', text));
+  return tile;
 }
 
 function renderOnbIntro(body) {
-  body.append(
-    el('p', 'onb__lead', 'SpaGlo - лёгкий плеер для музыки с вашего компьютера и видеообоев на рабочий стол.'),
-    onbList([
-      'Музыка: показывает всё из папок, которые вы выберете. Есть поиск, сортировка, очередь и плейлисты. Понимает mp3, flac, wav, ogg и m4a.',
-      'Видеообои: ставите свои ролики на рабочий стол, и они играют под значками. Если рабочий стол закрыт окнами, видео само встаёт на паузу.',
-      'Интернет и аккаунты не нужны. Файлы остаются на месте: плеер их только читает, ничего не копирует и не меняет.',
-      'Окно можно закрыть в трей, музыка и обои будут играть дальше.',
-    ]),
-  );
+  const grid = el('div', 'onb-tiles');
+  const tiles = [
+    ['note', 'Музыка из ваших папок'],
+    ['film', 'Живые обои на рабочий стол'],
+    ['play', 'Полноэкранный плеер'],
+    ['edit', 'Цвета под обложку'],
+    ['volume', 'Калибровка звука'],
+    ['queue', 'Системный плеер и трей'],
+  ];
+  tiles.forEach(([name, text], index) => grid.append(onbTile(name, text, index)));
+  body.append(el('p', 'onb__lead', 'Лёгкий плеер и живые обои. Без интернета и аккаунтов.'), grid);
 }
 
-function buildUsagePanel() {
-  const rows = [
-    { key: 'total', label: 'Всего у SpaGlo', note: 'Столько занимает всё приложение вместе' },
-    { key: 'app', label: '- сама программа', note: 'Rust: файлы, теги, значок в трее, обои' },
-    { key: 'web', label: '- окно (веб-дизайн)', note: 'WebView2: интерфейс и плеер, движок как в браузере Edge' },
+function buildUsagePanel(focusCore = false) {
+  const items = [
+    { key: 'total', name: 'Всё приложение' },
+    { key: 'app', name: 'Ядро' },
+    { key: 'web', name: 'Интерфейс' },
   ];
-  const root = el('div', 'usage');
-  const grid = el('div', 'usage__grid');
-  grid.append(el('span', 'usage__head'), el('span', 'usage__head', 'Память'), el('span', 'usage__head', 'Процессор'));
-  const cells = {};
-  for (const row of rows) {
-    const label = el('span', 'usage__label');
-    label.append(el('span', 'usage__name', row.label));
-    if (row.note) label.append(el('span', 'usage__note', row.note));
-    cells[row.key] = { memory: el('span', 'usage__value', '-'), cpu: el('span', 'usage__value', '-') };
-    grid.append(label, cells[row.key].memory, cells[row.key].cpu);
-    if (row.key === 'total') label.classList.add('is-total');
+  const root = el('div', focusCore ? 'usage usage--focus' : 'usage');
+  const cards = {};
+  for (const item of items) {
+    const card = el('div', 'ucard');
+    if (focusCore && item.key === 'app') card.classList.add('ucard--core');
+    const memory = el('span', 'ucard__mem', '-');
+    const cpu = el('span', 'ucard__cpu', '-');
+    const bar = el('span', 'ucard__bar');
+    const fill = el('i');
+    bar.append(fill);
+    card.append(el('span', 'ucard__name', item.name), memory, cpu, bar);
+    cards[item.key] = { card, memory, cpu, fill, mb: 0 };
+    root.append(card);
   }
-  const summary = el('p', 'usage__summary');
-  const detail = el('p', 'onb__detail');
-  const again = el('button', 'btn', 'Измерить');
+  const again = el('button', 'btn ucard__again', 'Обновить');
   again.type = 'button';
-  root.append(grid, summary, detail, again);
+  root.append(again);
+
+  const countTo = (cell, target) => {
+    const start = cell.mb;
+    cell.mb = target;
+    const began = performance.now();
+    const duration = document.documentElement.dataset.anim === 'off' ? 0 : 650;
+    const tick = (now) => {
+      const k = duration === 0 ? 1 : Math.min(1, (now - began) / duration);
+      const eased = 1 - Math.pow(1 - k, 3);
+      cell.memory.textContent = `${Math.round(start + (target - start) * eased)} МБ`;
+      if (k < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  };
 
   let run = 0;
-  const fill = (cell, mb, cpu) => {
-    cell.memory.textContent = mb === null ? '…' : `${Math.round(mb)} МБ`;
-    cell.cpu.textContent = cpu === null ? '…' : `${cpu.toFixed(1)}%`;
-  };
+  let measuredAt = 0;
   const measure = async () => {
     const current = ++run;
-    for (const row of rows) fill(cells[row.key], null, null);
-    summary.textContent = '';
-    detail.textContent = 'Измеряю, это займёт пару секунд…';
+    root.classList.add('is-measuring');
     again.disabled = true;
     try {
       const usage = await invoke('resource_usage');
       if (current !== run) return;
-      fill(cells.total, usage.totalMb, usage.cpuTotalPercent);
-      fill(cells.app, usage.appMb, usage.appCpuPercent);
-      fill(cells.web, usage.webviewMb, usage.webviewCpuPercent);
-      summary.textContent = `Весь SpaGlo занимает ${Math.round(usage.totalMb)} МБ: ${Math.round(usage.appMb)} МБ сама программа и ${Math.round(usage.webviewMb)} МБ окно с интерфейсом. Окно рисует встроенный движок, как в браузере Edge. Так устроены и многие другие приложения.`;
-      detail.textContent = `Процессов: ${usage.processes}. Процессор указан в процентах от всего процессора, а это ${usage.cpuCorePercent.toFixed(1)}% одного ядра.`;
-    } catch (err) {
+      const total = Math.max(usage.totalMb, 1);
+      const data = {
+        total: { mb: usage.totalMb, cpu: usage.cpuTotalPercent, share: 1 },
+        app: { mb: usage.appMb, cpu: usage.appCpuPercent, share: usage.appMb / total },
+        web: { mb: usage.webviewMb, cpu: usage.webviewCpuPercent, share: usage.webviewMb / total },
+      };
+      for (const key of Object.keys(data)) {
+        const cell = cards[key];
+        countTo(cell, data[key].mb);
+        cell.cpu.textContent = `${data[key].cpu.toFixed(1)}% процессора`;
+        cell.fill.style.width = `${Math.max(2, Math.round(data[key].share * 100))}%`;
+      }
+      measuredAt = performance.now();
+    } catch {
       if (current !== run) return;
-      for (const row of rows) cells[row.key].memory.textContent = cells[row.key].cpu.textContent = '-';
-      detail.textContent = isTauri ? `Не удалось измерить: ${errorText(err)}` : 'Замер доступен только в самом приложении.';
+      for (const cell of Object.values(cards)) {
+        cell.memory.textContent = '-';
+        cell.cpu.textContent = '-';
+        cell.fill.style.width = '0%';
+      }
     } finally {
-      again.disabled = false;
+      if (current === run) {
+        root.classList.remove('is-measuring');
+        again.disabled = false;
+      }
     }
   };
   again.addEventListener('click', measure);
-  return { root, measure, cancel: () => (run += 1) };
+  return { root, measure, cancel: () => (run += 1), age: () => (measuredAt === 0 ? Infinity : performance.now() - measuredAt) };
 }
 
 let onbUsage = null;
 
 function renderOnbHow(body) {
-  const part = (title, text) => {
+  const part = (name, title, text) => {
     const box = el('div', 'how__box');
-    box.append(el('span', 'how__title', title), el('span', 'how__text', text));
+    box.append(icon(name, 'icon--lg'), el('span', 'how__title', title), el('span', 'how__text', text));
     return box;
   };
   const diagram = el('div', 'how');
   diagram.append(
-    part('Сама программа (Rust)', 'Работает с файлами: ищет музыку, читает названия и обложки, хранит настройки, держит значок в трее и горячие клавиши. Весит совсем немного.'),
-    part('Окно (WebView2)', 'Это то, что вы видите. Оно же и играет музыку: очередь, перемешивание и повтор работают в нём.'),
-    part('Обои', 'Отдельное окно с видео, приклеенное к рабочему столу. Его создаёт и держит сама программа.'),
+    part('settings', 'Ядро', 'Rust: файлы, звук, трей'),
+    part('play', 'Окно', 'WebView2: интерфейс'),
+    part('film', 'Обои', 'Отдельное окно с видео'),
   );
   body.append(
-    el('p', 'onb__lead', 'Приложение состоит из трёх частей.'),
+    el('p', 'onb__lead', 'Спрячете окно в трей: интерфейс выгрузится, а музыка и обои продолжат играть.'),
     diagram,
-    el('h2', 'onb__sub', 'Что будет, если спрятать окно в трей'),
-    onbList([
-      'Весь рисунок окна выключается: страница не рисуется, анимации стоят, память сжимается до минимума.',
-      'Музыка и обои продолжают играть. Управлять ими можно медиаклавишами и из меню значка в трее.',
-      'Когда вы открываете окно, оно за долю секунды собирается заново. На это время появляется надпись «Загрузка интерфейса».',
-      'Разделы «Обои» и «Библиотека» тоже загружаются, только когда вы в них зашли, и выгружаются, когда вышли.',
-    ]),
-    el('h2', 'onb__sub', 'Где лежат ваши данные'),
-    onbList(['Только у вас на компьютере, в папке с данными приложения. Ничего не уходит в интернет.']),
   );
 }
 
 function renderOnbUsage(body) {
-  onbUsage = buildUsagePanel();
-  body.append(
-    el('p', 'onb__lead', 'Это живой замер, а не обещание. Цифры зависят от того, что сейчас играет.'),
-    onbUsage.root,
-    el('h2', 'onb__sub', 'Как это считается'),
-    onbList([
-      'Память: берём «приватный рабочий набор» процессов, те же числа показывает Диспетчер задач. Программа и окно считаются отдельно: в Диспетчере строка SpaGlo показывает только программу, а окно лежит в отдельных строках про WebView2.',
-      'Процессор: смотрим, сколько времени процессы работали за 2 секунды. Проценты от всего процессора, как в Диспетчере задач.',
-      'Нажмите «Измерить» после того, как включите музыку или обои, и сравните.',
-    ]),
-    el('h2', 'onb__sub', 'Как сделать ещё легче'),
-    onbList([
-      'Выключите «Анимации» в настройках.',
-      'Оставьте паузу обоев, когда рабочий стол закрыт окнами.',
-      'Для обоев берите ролики поменьше по разрешению.',
-      'Включите фоновый режим: спрятанное окно почти ничего не ест.',
-    ]),
-  );
+  onbUsage = buildUsagePanel(true);
+  body.append(onbUsage.root);
   onbUsage.measure();
 }
 
-function onbSwitch(title, note, checked, onChange) {
+function onbSwitch(title, checked, onChange) {
   const label = el('label', 'switch-row');
   const text = el('span', 'switch-row__text');
-  text.append(el('span', 'switch-row__title', title), el('span', 'switch-row__note', note));
+  text.append(el('span', 'switch-row__title', title));
   const input = el('input', 'switch');
   input.type = 'checkbox';
   input.checked = checked;
@@ -1688,16 +2327,37 @@ function onbSwitch(title, note, checked, onChange) {
 }
 
 function renderOnbSetup(body) {
+  const note = () => (library.size > 0 ? `В библиотеке: ${formatCount(library.size)} ${tracksWord(library.size)}` : '');
+
   const folder = el('div', 'opt-row');
-  const add = el('button', 'btn btn--accent', 'Добавить папку с музыкой');
-  add.type = 'button';
-  add.addEventListener('click', async () => {
+  const folderButton = el('button', 'btn btn--accent', 'Добавить папку');
+  folderButton.type = 'button';
+  const count = el('span', 'view-meta', note());
+  folderButton.addEventListener('click', async () => {
     await addFolders();
-    count.textContent = library.size > 0 ? `В библиотеке: ${formatCount(library.size)} ${tracksWord(library.size)}` : '';
+    count.textContent = note();
   });
-  const count = el('span', 'view-meta', library.size > 0 ? `В библиотеке: ${formatCount(library.size)} ${tracksWord(library.size)}` : '');
-  folder.append(el('span', 'opt-row__title', 'Музыка'), el('span', 'onb__inline'));
-  folder.lastChild.append(count, add);
+  const folderTools = el('span', 'onb__inline');
+  folderTools.append(count, folderButton);
+  folder.append(el('span', 'opt-row__title', 'Музыка'), folderTools);
+
+  const wallpaper = el('div', 'opt-row');
+  const wallpaperButton = el('button', 'btn', 'Выбрать видео');
+  wallpaperButton.type = 'button';
+  wallpaperButton.addEventListener('click', () => {
+    closeOnboarding();
+    showView('wallpaper');
+  });
+  wallpaper.append(el('span', 'opt-row__title', 'Обои'), wallpaperButton);
+
+  const sound = el('div', 'opt-row');
+  const soundButton = el('button', 'btn', 'Пройти калибровку');
+  soundButton.type = 'button';
+  soundButton.addEventListener('click', () => {
+    closeOnboarding();
+    openCalibration();
+  });
+  sound.append(el('span', 'opt-row__title', 'Звук'), soundButton);
 
   const accent = el('div', 'opt-row');
   const swatches = el('div', 'swatches');
@@ -1705,19 +2365,19 @@ function renderOnbSetup(body) {
   accent.append(el('span', 'opt-row__title', 'Цвет акцента'), swatches);
 
   body.append(
-    el('p', 'onb__lead', 'Всё это можно поменять позже в настройках.'),
     folder,
+    wallpaper,
+    sound,
     accent,
-    onbSwitch('Анимации', 'Плавное появление разделов. Выключите ради минимальной нагрузки.', ui.anim, (anim) => setUi({ anim })),
-    onbSwitch(
-      'Работать в фоне',
-      'Закрытие окна прячет SpaGlo в трей, музыка и обои продолжают играть.',
-      Boolean(settings.get('background')),
-      (enabled) => {
-        settings.set('background', enabled);
-        applyBackgroundMode(enabled);
-      },
-    ),
+    onbSwitch('Подстройка под обложку', ui.adapt, (adapt) => {
+      setUi({ adapt });
+      refreshTint();
+    }),
+    onbSwitch('Анимации', ui.anim, (anim) => setUi({ anim })),
+    onbSwitch('Работать в фоне', Boolean(settings.get('background')), (enabled) => {
+      settings.set('background', enabled);
+      applyBackgroundMode(enabled);
+    }),
   );
   renderOnbAccent();
 }
@@ -1781,7 +2441,7 @@ $('onb-open').addEventListener('click', openOnboarding);
 $('factory-reset').addEventListener('click', () => {
   openModal({
     title: 'Сбросить до заводских?',
-    body: 'Будут удалены библиотека, плейлисты, список обоев и все настройки. Видеообои выключатся. Файлы на диске останутся на месте. Отменить это нельзя.',
+    body: 'Удалятся библиотека, плейлисты, список обоев и все настройки. Видеообои выключатся. Файлы на диске останутся. Вернуть назад нельзя.',
     actions: [
       { label: 'Отмена' },
       {
@@ -1809,6 +2469,10 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function suspendUi() {
   if (uiSuspended) return;
   uiSuspended = true;
+  closeCalibration();
+  setBlurBackground(null);
+  closeNowPlaying();
+  player.setUiVisible?.(false);
   resumeToken += 1;
   document.documentElement.dataset.suspended = 'on';
   closeMenu();
@@ -1826,6 +2490,7 @@ function suspendUi() {
 async function resumeUi() {
   if (!uiSuspended) return;
   const token = ++resumeToken;
+  player.setUiVisible?.(true);
   const started = performance.now();
   document.documentElement.dataset.suspended = 'loading';
   await nextFrame();
@@ -1988,9 +2653,50 @@ function renderPlaylistNav() {
     item.append(button);
     return item;
   });
+  const query = $('playlist-search').value.trim().toLowerCase();
+  let shown = 0;
+  nodes.forEach((item, index) => {
+    const match = !query || playlists.list[index].name.toLowerCase().includes(query);
+    item.hidden = !match;
+    if (match) shown += 1;
+  });
   $('playlist-nav').replaceChildren(...nodes);
   $('playlist-nav-empty').hidden = nodes.length > 0;
+  $('playlist-search-box').hidden = nodes.length === 0;
+  $('playlist-nav-none').hidden = nodes.length === 0 || shown > 0;
 }
+
+$('playlist-search').addEventListener('input', () => renderPlaylistNav());
+$('playlist-search').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('playlist-search').value) {
+    event.preventDefault();
+    $('playlist-search').value = '';
+    renderPlaylistNav();
+  }
+});
+
+let sidebarWheelAt = 0;
+document.querySelector('.sidebar').addEventListener(
+  'wheel',
+  (event) => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    const now = performance.now();
+    if (now - sidebarWheelAt < 320 || Math.abs(event.deltaY) < 4) return;
+    sidebarWheelAt = now;
+    const items = [
+      ...[...document.querySelectorAll('.nav-item:not([hidden])')].sort((a, b) => Number(a.style.order) - Number(b.style.order)),
+      ...(layout.playlists ? document.querySelectorAll('.playlist-nav li:not([hidden]) .playlist-link') : []),
+    ];
+    const at = items.findIndex((item) => item.classList.contains('is-active'));
+    const target = items[Math.min(items.length - 1, Math.max(0, at + (event.deltaY > 0 ? 1 : -1)))];
+    if (target && target !== items[at]) {
+      target.click();
+      target.scrollIntoView({ block: 'nearest' });
+    }
+  },
+  { passive: false },
+);
 
 $('playlist-nav').addEventListener('click', (event) => {
   const button = event.target.closest('.playlist-link');
@@ -2001,8 +2707,11 @@ $('playlist-new').addEventListener('click', () => createPlaylistDialog());
 
 function openPlaylist(id) {
   if (!playlists.get(id)) return;
+  const again = currentView === 'playlist' && currentPlaylistId !== id;
+  const from = playlists.list.findIndex((item) => item.id === currentPlaylistId);
+  const to = playlists.list.findIndex((item) => item.id === id);
   currentPlaylistId = id;
-  showView('playlist');
+  showView('playlist', again ? { again: true, dir: to >= from ? 'up' : 'down' } : {});
 }
 
 function playablePaths(playlist) {
@@ -2179,18 +2888,18 @@ playlistList.addEventListener('keydown', (event) => {
   const playlist = playlists.get(currentPlaylistId);
   if (!playlist) return;
 
-  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+  if (isBind(event, 'move-up') || isBind(event, 'move-down')) {
     event.preventDefault();
-    const target = index + (event.key === 'ArrowUp' ? -1 : 1);
+    const target = index + (isBind(event, 'move-up') ? -1 : 1);
     if (!playlists.move(playlist.id, index, target)) return;
     savePlaylists();
     renderPlaylist();
     playlistList.children[target]?.focus();
-  } else if (event.key === 'Delete') {
+  } else if (isBind(event, 'item-remove')) {
     event.preventDefault();
     removeFromPlaylist(index);
     (playlistList.children[index] ?? playlistList.lastElementChild)?.focus();
-  } else if (event.key === 'Enter') {
+  } else if (isBind(event, 'item-play')) {
     event.preventDefault();
     const path = playlist.paths[index];
     if (path && library.has(path)) playPlaylist({ startPath: path });
@@ -2208,11 +2917,19 @@ $('queue-save').addEventListener('click', () => {
   createPlaylistDialog(paths);
 });
 
-function showView(name) {
-  currentView = name;
-  for (const view of document.querySelectorAll('.view')) {
-    view.hidden = view.id !== `view-${name}`;
+let pendingSwap = null;
+
+function showView(name, { again = false, dir = null } = {}) {
+  pendingSwap?.();
+  const current = [...document.querySelectorAll('.view')].find((view) => !view.hidden);
+  const animate = Boolean(current) && (current.id !== `view-${name}` || again) && ui.anim && ui.animViews && !uiSuspended;
+  if (dir) document.documentElement.dataset.dir = dir;
+  else if (current) {
+    const order = ['library', 'queue', 'wallpaper', 'settings', 'playlist'];
+    const from = order.indexOf(current.id.replace('view-', ''));
+    document.documentElement.dataset.dir = order.indexOf(name) >= from ? 'up' : 'down';
   }
+  currentView = name;
   for (const button of document.querySelectorAll('.nav-item')) {
     const active = button.dataset.view === name;
     button.classList.toggle('is-active', active);
@@ -2221,111 +2938,36 @@ function showView(name) {
   }
   closeMenu();
 
-  renderPlaylistNav();
-  if (name === 'queue') renderQueue();
-  if (name === 'settings') renderSettings();
-  if (name === 'wallpaper') renderWallpaper();
-  else unloadWallpaperTiles();
-  if (name === 'playlist') renderPlaylist();
+  const apply = () => {
+    pendingSwap = null;
+    if (currentView !== name) return;
+    for (const view of document.querySelectorAll('.view')) {
+      view.classList.remove('is-leaving');
+      view.hidden = view.id !== `view-${name}`;
+    }
+    renderPlaylistNav();
+    if (name === 'library') trackList.refresh();
+    if (name === 'queue') renderQueue();
+    if (name === 'settings') renderSettings();
+    if (name === 'wallpaper') renderWallpaper();
+    else unloadWallpaperTiles();
+    if (name === 'playlist') renderPlaylist();
+  };
+
+  if (!animate) {
+    apply();
+    return;
+  }
+  current.classList.add('is-leaving');
+  const timer = setTimeout(apply, 150);
+  pendingSwap = () => {
+    clearTimeout(timer);
+    apply();
+  };
 }
 
 for (const button of document.querySelectorAll('.nav-item')) {
   button.addEventListener('click', () => showView(button.dataset.view));
-}
-
-let lastMediaCommand = { group: '', at: 0 };
-
-function mediaCommand(name) {
-  const group = name === 'next' || name === 'prev' ? name : 'playpause';
-  const now = performance.now();
-  if (group === lastMediaCommand.group && now - lastMediaCommand.at < 300) return;
-  lastMediaCommand = { group, at: now };
-
-  if (name === 'toggle') togglePlay();
-  else if (name === 'play') {
-    if (player.current) player.play();
-    else startLibrary();
-  } else if (name === 'pause') player.pause();
-  else if (name === 'next') playNext();
-  else if (name === 'prev') playPrev();
-}
-
-const GLOBAL_MEDIA_KEYS = {
-  MediaPlayPause: 'toggle',
-  MediaTrackNext: 'next',
-  MediaTrackPrevious: 'prev',
-};
-
-async function setMediaKeys(enabled) {
-  if (!isTauri) return;
-  const failed = [];
-
-  for (const [key, command] of Object.entries(GLOBAL_MEDIA_KEYS)) {
-    try {
-      if (await isRegistered(key)) await unregister(key);
-      if (enabled) {
-        await register(key, (event) => {
-          if (event.state === 'Pressed') mediaCommand(command);
-        });
-      }
-    } catch (err) {
-      console.warn(`Медиаклавиша ${key}:`, err);
-      failed.push(key);
-    }
-  }
-
-  if (enabled && failed.length > 0) {
-    toast(
-      'Не удалось занять медиаклавиши: вероятно, их использует другое приложение. Пока окно SpaGlo активно, клавиши всё равно работают.',
-      { type: 'error' },
-    );
-  }
-}
-
-function setupMediaSession() {
-  if (!('mediaSession' in navigator)) return;
-  const handlers = {
-    play: () => mediaCommand('play'),
-    pause: () => mediaCommand('pause'),
-    previoustrack: () => mediaCommand('prev'),
-    nexttrack: () => mediaCommand('next'),
-    stop: () => player.pause(),
-    seekto: (details) => {
-      if (typeof details.seekTime === 'number') player.seek(details.seekTime);
-    },
-  };
-  for (const [action, handler] of Object.entries(handlers)) {
-    try {
-      navigator.mediaSession.setActionHandler(action, handler);
-    } catch {
-    }
-  }
-}
-
-function updateMediaMetadata(track, coverUrl) {
-  if (!('mediaSession' in navigator)) return;
-  navigator.mediaSession.metadata = track
-    ? new MediaMetadata({
-        title: track.title,
-        artist: track.artist || UNKNOWN_ARTIST,
-        album: track.album || '',
-        artwork: coverUrl ? [{ src: coverUrl }] : [],
-      })
-    : null;
-}
-
-function updateMediaPosition() {
-  if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
-  const duration = player.duration;
-  if (!player.current || duration <= 0) return;
-  try {
-    navigator.mediaSession.setPositionState({
-      duration,
-      position: Math.min(player.currentTime, duration),
-      playbackRate: 1,
-    });
-  } catch {
-  }
 }
 
 let lastQueueSaved = '';
@@ -2353,7 +2995,6 @@ player.addEventListener('state', () => {
 
 player.addEventListener('time', () => {
   renderTime();
-  updateMediaPosition();
   if (player.current && performance.now() - positionSavedAt > 5000) savePosition();
 });
 
@@ -2382,8 +3023,17 @@ player.addEventListener('blocked', () => {
   toast('WebView не дал сам включить звук. Нажмите кнопку воспроизведения в окне SpaGlo');
 });
 
+player.addEventListener('nativeerror', (event) => {
+  const { track, path, message } = event.detail;
+  const title = track ? track.title : path.split(/[\\/]/).pop();
+  toast(`«${title}»: ${message}`, {
+    type: 'error',
+    action: { label: 'Убрать из библиотеки', onClick: () => removeTracks([path]) },
+  });
+});
+
 player.addEventListener('errorstop', () => {
-  toast('Воспроизведение остановлено: несколько треков подряд не открылись. Проверьте, на месте ли папки с музыкой', {
+  toast('Остановился: несколько треков подряд не открылись. Проверьте, на месте ли папки с музыкой', {
     type: 'error',
   });
 });
@@ -2429,6 +3079,16 @@ player.addEventListener('trackerror', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (np.open) {
+    if (isBind(event, 'np-close')) closeNowPlaying();
+    else if (isBind(event, 'np-next')) playNext();
+    else if (isBind(event, 'np-prev')) playPrev();
+    else if (isBind(event, 'play-pause') && event.target.tagName !== 'BUTTON') {
+      event.preventDefault();
+      togglePlay();
+    }
+    return;
+  }
   if (event.key === 'Escape') {
     if (!dom.menu.hidden) closeMenu();
     else if (!dom.modal.hidden) closeModal();
@@ -2437,24 +3097,28 @@ document.addEventListener('keydown', (event) => {
   }
   if (!dom.modal.hidden) return;
 
-  if (event.ctrlKey && event.code === 'KeyF') {
+  if (isBind(event, 'search')) {
     event.preventDefault();
     showView('library');
-    dom.search.focus();
-    dom.search.select();
+    const focusSearch = () => {
+      dom.search.focus();
+      dom.search.select();
+    };
+    if (dom.search.offsetParent) focusSearch();
+    else setTimeout(focusSearch, 190);
     return;
   }
 
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest('input[type="text"]')) return;
 
-  if (event.code === 'Space' && !target?.closest('button, input, .menu')) {
+  if (isBind(event, 'play-pause') && !target?.closest('button, input, .menu')) {
     event.preventDefault();
     togglePlay();
-  } else if (event.ctrlKey && event.code === 'ArrowRight') {
+  } else if (isBind(event, 'next')) {
     event.preventDefault();
     playNext();
-  } else if (event.ctrlKey && event.code === 'ArrowLeft') {
+  } else if (isBind(event, 'prev')) {
     event.preventDefault();
     playPrev();
   }
@@ -2480,8 +3144,23 @@ async function boot() {
       .catch(() => {});
   }
 
+  setVoiceEnabled(Boolean(settings.get('voiceOn')));
+  setupTitlebar();
+  $('mini-pin').setAttribute('aria-pressed', String(Boolean(settings.get('miniPin'))));
+  updateMini();
+  bindOverrides = normalizeBinds(settings.get('binds'));
+  renderBinds();
+  layout = normalizeLayout(settings.get('layout'));
+  applyLayoutNow();
+  renderLayoutControls();
   ui = normalizeUi(settings.get('ui'));
+  if (!settings.get('designV2')) {
+    ui = normalizeUi({ ...ui, accent: 'ios', radius: 'round' });
+    settings.set('ui', ui);
+    settings.set('designV2', true);
+  }
   applyUi();
+  setupSettingsFold();
   if (settings.get('background')) applyBackgroundMode(true);
   if (isTauri) invoke('wallpaper_set_autopause', { enabled: settings.get('wallpaperAutopause') !== false }).catch(() => {});
 
@@ -2507,7 +3186,7 @@ async function boot() {
       const missingFolders = folders.filter((folder) => unavailableRoots.has(folder));
       if (missingFolders.length > 0) {
         toast(
-          `Недоступно папок: ${missingFolders.length}. Их треки не будут играть, пока папки не появятся. Подробности в настройках`,
+          `Не нашлось папок: ${missingFolders.length}. Их треки не играют, пока папки не вернутся. Подробнее в настройках`,
           { type: 'error' },
         );
       }
@@ -2522,13 +3201,17 @@ async function boot() {
   const savedRepeat = settings.get('repeat');
   const savedQueue = asList(settings.get('queue'));
 
-  player.volume = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 0.8;
-  player.repeat =REPEAT_TITLES[savedRepeat] ? savedRepeat : 'off';
-  player.setMuted(savedMuted);
-  player.setShuffle(savedShuffle);
-
-  lastQueueSaved = savedQueue.join('\n');
-  player.setQueue(savedQueue);
+  if (player.init) await player.init();
+  const engineBusy = Boolean(player.current);
+  if (!engineBusy) {
+    player.volume = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 0.8;
+    player.repeat = REPEAT_TITLES[savedRepeat] ? savedRepeat : 'off';
+    player.setMuted(savedMuted);
+    player.setShuffle(savedShuffle);
+    player.setQueue(savedQueue);
+  }
+  lastQueueSaved = player.queue.join('\n');
+  applyEqFromSettings();
 
   renderLibrary();
   renderNowPlaying();
@@ -2539,7 +3222,7 @@ async function boot() {
   renderQueue();
 
   const lastPath = settings.get('lastPath');
-  if (typeof lastPath === 'string' && library.has(lastPath)) {
+  if (!engineBusy && typeof lastPath === 'string' && library.has(lastPath)) {
     const position = Number(settings.get('lastPosition')) || 0;
     player.restore(library.visiblePaths(), lastPath, position);
     const index = library.view.findIndex((track) => track.path === lastPath);
@@ -2550,15 +3233,8 @@ async function boot() {
     openOnboarding();
   }
 
-  setupMediaSession();
   if (isTauri) {
     await listen('scan-progress', (event) => onScanProgress(event.payload));
-    await listen('tray-command', (event) => {
-      if (event.payload === 'toggle') togglePlay();
-      else if (event.payload === 'next') playNext();
-      else if (event.payload === 'prev') playPrev();
-    });
-    if (settings.get('mediaKeys')) await setMediaKeys(true);
 
     const wallpaperPath = settings.get('wallpaperPath');
     if (settings.get('wallpaperOn') && wallpaperPath && !(await startWallpaper(wallpaperPath))) {
@@ -2571,6 +3247,335 @@ window.addEventListener('beforeunload', () => {
   if (player.current) settings.set('lastPosition', Math.floor(player.currentTime));
   flushStore();
 });
+
+const np = { open: false, items: new Map(), seeking: false };
+const NP_GEOMETRY = {
+  0: { scale: 1, shift: 0, alpha: 1 },
+  1: { scale: 0.62, shift: 322, alpha: 0.78 },
+  2: { scale: 0.44, shift: 452, alpha: 0.46 },
+  3: { scale: 0.32, shift: 548, alpha: 0.2 },
+};
+
+async function coverFor(path) {
+  if (coverCache.has(path)) return coverCache.get(path);
+  let url = null;
+  if (isTauri) {
+    try {
+      url = await invoke('get_cover', { path });
+    } catch {
+      url = null;
+    }
+  }
+  coverCache.set(path, url);
+  if (coverCache.size > COVER_CACHE_LIMIT) coverCache.delete(coverCache.keys().next().value);
+  return url;
+}
+
+function npEntries() {
+  const entries = [];
+  const before = player.previous(3).reverse();
+  before.forEach((track, index) => entries.push({ track, offset: index - before.length }));
+  if (player.current) entries.push({ track: player.current, offset: 0 });
+  const queued = player.queue.map((path) => library.get(path)).filter(Boolean);
+  [...queued, ...player.upcoming(6)].slice(0, 3).forEach((track, index) => entries.push({ track, offset: index + 1 }));
+  return entries;
+}
+
+function npCreateItem(track) {
+  const item = el('div', 'np__item');
+  item.dataset.path = track.path;
+  const cover = el('div', 'np__cover');
+  const image = document.createElement('img');
+  image.alt = '';
+  image.hidden = true;
+  cover.append(image, icon('note', 'np__placeholder'));
+  const label = el('div', 'np__label');
+  label.append(el('span', 'np__title', track.title), el('span', 'np__artist', track.artist || UNKNOWN_ARTIST));
+  item.append(cover, label);
+  item.addEventListener('click', () => npPick(item.dataset.path));
+  coverFor(track.path).then((url) => {
+    if (!url || !item.isConnected) return;
+    image.src = url;
+    image.hidden = false;
+    cover.querySelector('.np__placeholder').hidden = true;
+    if (item.classList.contains('is-center')) npBackground(url);
+  });
+  return item;
+}
+
+function npBackground(url) {
+  $('np-bg').style.backgroundImage = url ? `url("${url}")` : '';
+}
+
+function npPick(path) {
+  if (player.current && player.current.path === path) {
+    togglePlay();
+    return;
+  }
+  const queueIndex = player.queue.indexOf(path);
+  if (queueIndex >= 0) player.playFromQueue(queueIndex);
+  else player.jumpTo(path);
+}
+
+function renderNpStage() {
+  if (!np.open) return;
+  const stage = $('np-stage');
+  const fit = Math.min(1, window.innerWidth / 1180, (stage.clientHeight || 600) / 560);
+  const seen = new Set();
+
+  for (const { track, offset } of npEntries()) {
+    if (seen.has(track.path)) continue;
+    seen.add(track.path);
+    let item = np.items.get(track.path);
+    if (!item) {
+      item = npCreateItem(track);
+      np.items.set(track.path, item);
+      stage.append(item);
+    }
+    const geometry = NP_GEOMETRY[Math.abs(offset)];
+    const size = Math.round(380 * fit * geometry.scale);
+    const shift = Math.sign(offset) * geometry.shift * fit;
+    item.classList.remove('is-leaving');
+    item.classList.toggle('is-center', offset === 0);
+    item.classList.toggle('is-far', Math.abs(offset) >= 2);
+    item.style.width = `${size}px`;
+    item.style.top = `${Math.round(stage.clientHeight / 2 - size / 2 - 40 * fit)}px`;
+    item.style.transform = `translateX(calc(-50% + ${Math.round(shift)}px))`;
+    item.style.opacity = String(geometry.alpha);
+    item.style.zIndex = String(10 - Math.abs(offset));
+    item.dataset.offset = String(offset);
+    if (offset === 0) {
+      const cached = coverCache.get(track.path);
+      if (cached) npBackground(cached);
+    }
+  }
+
+  for (const [path, item] of np.items) {
+    if (seen.has(path)) continue;
+    np.items.delete(path);
+    item.classList.add('is-leaving');
+    item.style.opacity = '0';
+    setTimeout(() => item.remove(), 450);
+  }
+  if (!player.current) npBackground(null);
+}
+
+function renderNpPlay() {
+  if (!np.open) return;
+  const playing = player.playing;
+  $('np-play-icon').firstElementChild.setAttribute('href', playing ? '#i-pause' : '#i-play');
+  $('np-play').title = playing ? 'Пауза' : 'Воспроизвести';
+}
+
+function renderNpTime() {
+  if (!np.open || np.seeking) return;
+  const duration = player.duration;
+  const time = player.current ? player.currentTime : 0;
+  const seek = $('np-seek');
+  seek.value = duration > 0 ? String(Math.round((time / duration) * 1000)) : '0';
+  seek.disabled = !player.current || duration <= 0;
+  paintRange(seek);
+  $('np-time-current').textContent = formatDuration(time);
+  $('np-time-total').textContent = formatDuration(duration);
+}
+
+function openNowPlaying() {
+  if (!player.current || np.open) return;
+  np.open = true;
+  $('np').hidden = false;
+  renderNpStage();
+  renderNpPlay();
+  renderNpTime();
+  $('np-play').focus();
+}
+
+function closeNowPlaying() {
+  if (!np.open) return;
+  np.open = false;
+  $('np').hidden = true;
+  for (const item of np.items.values()) item.remove();
+  np.items.clear();
+  npBackground(null);
+}
+
+player.addEventListener('trackchange', () => {
+  if (!np.open) return;
+  if (!player.current) closeNowPlaying();
+  else renderNpStage();
+  renderNpTime();
+});
+player.addEventListener('queuechange', renderNpStage);
+player.addEventListener('state', renderNpPlay);
+player.addEventListener('time', renderNpTime);
+window.addEventListener('resize', renderNpStage);
+
+$('np-close').addEventListener('click', closeNowPlaying);
+$('np-prev').addEventListener('click', playPrev);
+$('np-next').addEventListener('click', playNext);
+$('np-play').addEventListener('click', togglePlay);
+$('np-seek').addEventListener('input', (event) => {
+  np.seeking = true;
+  paintRange(event.target);
+  const duration = player.duration;
+  $('np-time-current').textContent = formatDuration((Number(event.target.value) / 1000) * duration);
+});
+$('np-seek').addEventListener('change', (event) => {
+  np.seeking = false;
+  player.seek((Number(event.target.value) / 1000) * player.duration);
+});
+$('np-stage').addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault();
+    if (Math.abs(event.deltaY) < 8) return;
+    if (event.deltaY > 0) playNext();
+    else playPrev();
+  },
+  { passive: false },
+);
+
+const CAL_BANDS = [125, 250, 500, 1000, 2000, 4000, 8000];
+const CAL_REF = 3;
+const cal = { open: false, step: 0, levels: [], slider: 400 };
+
+function calGains(levels) {
+  const decibels = levels.map((level) => -60 + 60 * level);
+  return decibels.map((value) => Math.max(-9, Math.min(9, Math.round((value - decibels[CAL_REF]) * 6) / 10)));
+}
+
+function calSend(type, data = {}) {
+  if (player.send) player.send(type, data);
+}
+
+function formatGain(value) {
+  const text = Math.abs(value).toFixed(1).replace('.', ',');
+  if (value > 0) return `+${text} дБ`;
+  if (value < 0) return `-${text} дБ`;
+  return '0 дБ';
+}
+
+function applyEqFromSettings() {
+  const gains = settings.get('eqGains');
+  calSend('setEq', { gains: Array.isArray(gains) ? gains : [], enabled: Boolean(settings.get('eqOn')) });
+}
+
+function renderCalSettings() {
+  const gains = settings.get('eqGains');
+  const ready = Array.isArray(gains) && gains.length === CAL_BANDS.length;
+  $('cal-on').checked = ready && Boolean(settings.get('eqOn'));
+  $('cal-on').disabled = !ready;
+  $('cal-reset').disabled = !ready;
+  $('cal-start').textContent = ready ? 'Пройти тест заново' : 'Пройти тест';
+}
+
+function renderCal() {
+  const last = CAL_BANDS.length;
+  const done = cal.step >= last;
+  $('cal-dots').replaceChildren(
+    ...Array.from({ length: last + 1 }, (_, index) => el('i', index === cal.step ? 'is-active' : '')),
+  );
+  $('cal-title').textContent = done ? 'Результат' : 'Калибровка звука';
+  const body = $('cal-body');
+  body.replaceChildren();
+
+  if (!done) {
+    const freq = el('div', 'cal__freq', `${CAL_BANDS[cal.step]} Гц`);
+    const slider = el('input', 'range cal__slider');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '1000';
+    slider.step = '1';
+    slider.value = String(cal.slider);
+    slider.setAttribute('aria-label', 'Громкость тона');
+    paintRange(slider);
+    slider.addEventListener('input', () => {
+      cal.slider = Number(slider.value);
+      paintRange(slider);
+      calSend('toneLevel', { level: cal.slider / 1000 });
+    });
+    body.append(
+      el('p', 'onb__lead', `Шаг ${cal.step + 1} из ${last}. Опускайте ползунок, пока звук не исчезнет.`),
+      freq,
+      slider,
+    );
+    calSend('toneStart', { frequency: CAL_BANDS[cal.step], level: cal.slider / 1000 });
+  } else {
+    calSend('toneStop');
+    const gains = calGains(cal.levels);
+    const chart = el('div', 'cal__chart');
+    gains.forEach((gain, index) => {
+      const row = el('div', 'cal__row');
+      const track = el('span', 'cal__track');
+      const fill = el('i', gain >= 0 ? 'is-up' : 'is-down');
+      fill.style.width = `${(Math.abs(gain) / 9) * 50}%`;
+      track.append(fill);
+      row.append(el('span', 'cal__band', `${CAL_BANDS[index]} Гц`), track, el('span', 'cal__gain', formatGain(gain)));
+      chart.append(row);
+    });
+    body.append(el('p', 'onb__lead', 'Так звук будет подправлен под ваши наушники и слух.'), chart);
+  }
+
+  $('cal-back').hidden = cal.step === 0;
+  $('cal-next').textContent = done ? 'Применить' : cal.step === last - 1 ? 'Показать результат' : 'Звук пропал';
+}
+
+function openCalibration() {
+  if (!isTauri) {
+    toast('Калибровка работает только в самом приложении', { type: 'error' });
+    return;
+  }
+  player.pause();
+  cal.open = true;
+  cal.step = 0;
+  cal.levels = [];
+  cal.slider = 400;
+  $('cal').hidden = false;
+  renderCal();
+  $('cal-next').focus();
+}
+
+function closeCalibration() {
+  if (!cal.open) return;
+  cal.open = false;
+  calSend('toneStop');
+  $('cal').hidden = true;
+}
+
+$('cal-start').addEventListener('click', openCalibration);
+$('cal-cancel').addEventListener('click', closeCalibration);
+$('cal-back').addEventListener('click', () => {
+  if (cal.step === 0) return;
+  cal.step -= 1;
+  cal.slider = Math.round((cal.levels[cal.step] ?? 0.4) * 1000);
+  renderCal();
+});
+$('cal-next').addEventListener('click', () => {
+  if (cal.step < CAL_BANDS.length) {
+    cal.levels[cal.step] = cal.slider / 1000;
+    cal.step += 1;
+    cal.slider = 400;
+    renderCal();
+    return;
+  }
+  settings.set('eqGains', calGains(cal.levels));
+  settings.set('eqOn', true);
+  applyEqFromSettings();
+  closeCalibration();
+  renderCalSettings();
+  toast('Калибровка применена');
+});
+$('cal-on').addEventListener('change', (event) => {
+  settings.set('eqOn', event.target.checked);
+  applyEqFromSettings();
+});
+$('cal-reset').addEventListener('click', () => {
+  settings.set('eqGains', []);
+  settings.set('eqOn', false);
+  applyEqFromSettings();
+  renderCalSettings();
+});
+
+document.querySelector('.player__track').addEventListener('click', openNowPlaying);
 
 boot().catch((err) => {
   console.error(err);
